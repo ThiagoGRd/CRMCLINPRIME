@@ -12,7 +12,7 @@ import { toast } from "sonner";
 import { createTask, listOpenTasks } from "@/lib/tasks-data";
 import { invalidateTaskCaches } from "@/lib/task-cache";
 import { demandDueAt, demandTitle } from "@/lib/tasks";
-import { lastByPatient, MESSAGE_COLUMNS, type InboxMessage, type LastMessage } from "@/lib/inbox";
+import { lastByPatient, mergeMessages, MESSAGE_COLUMNS, type InboxMessage, type LastMessage } from "@/lib/inbox";
 import { PatientPanel } from "@/components/pacientes/patient-panel";
 import { NewTaskDialog } from "@/components/fila/new-task-dialog";
 import { ReceptionPilotPanel } from "./reception-pilot-panel";
@@ -54,17 +54,16 @@ export function InboxClient() {
   const qc = useQueryClient();
   const searchParams = useSearchParams();
   const [convs, setConvs] = useState<Conversation[]>([]);
-  const [patientChannels, setPatientChannels] = useState<Record<string, string[]>>({});
+  const [lastByChannel, setLastByChannel] = useState(new Map<string, Map<string, LastMessage>>());
+  const listRequest = useRef({ sequence: 0 });
   const [search, setSearch] = useState("");
   const [channelFilter, setChannelFilter] = useState<string>("all");
-  const [sendChannelId, setSendChannelId] = useState<string>("");
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<Message[]>([]);
-  // de quem são as mensagens em "messages": até a nova conversa carregar, nada da anterior aparece nem vira demanda
-  const [loadedFor, setLoadedFor] = useState<string | null>(null);
-  const loadedForRef = useRef<string | null>(null);
-  const [text, setText] = useState("");
-  const [sending, setSending] = useState(false);
+  const [thread, setThread] = useState<{ key: string; rows: Message[]; error?: boolean }>();
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [channelSelections, setChannelSelections] = useState<Record<string, string>>({});
+  const pendingSends = useRef(new Set<string>());
+  const [sendingDestinations, setSendingDestinations] = useState<string[]>([]);
   const [creatingDemand, setCreatingDemand] = useState(false);
   const [showPanel, setShowPanel] = useState(false);
   const [panelPatientId, setPanelPatientId] = useState<string | null>(null);
@@ -78,17 +77,18 @@ export function InboxClient() {
   const [now, setNow] = useState<Date | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const activeIdRef = useRef<string | null>(null);
-  activeIdRef.current = activeId;
+  useEffect(() => { activeIdRef.current = activeId; }, [activeId]);
 
   const supabase = useMemo(() => createClient(), []);
 
   // Canais WhatsApp conectados na VPS
   const { data: channels } = useQuery({
-    queryKey: ["channels"],
+    queryKey: ["channels", org.id],
     queryFn: async () => {
       const { data } = await supabase
         .from("channels")
         .select("id,instance_name,display_name,status,config")
+        .eq("org_id", org.id)
         .order("created_at", { ascending: true });
       return (data ?? []) as ChannelItem[];
     },
@@ -105,18 +105,47 @@ export function InboxClient() {
     return m;
   }, [channels]);
 
+  // A lista em Todos é consolidada, mas caixa, histórico, rascunho e destino de envio não são intercambiáveis.
+  const scopedChannel = channelFilter === "all" ? null : channelFilter;
+  const threadKey = activeId ? JSON.stringify([org.id, activeId, scopedChannel]) : "";
+  const loaded = Boolean(threadKey && thread?.key === threadKey);
+  const threadError = loaded && Boolean(thread?.error);
+  const shownMessages = useMemo(() => loaded
+    ? (thread?.rows ?? []).filter((row) => row.patient_id === activeId && (!scopedChannel || row.channel_id === scopedChannel))
+    : [], [loaded, thread, activeId, scopedChannel]);
+  const connectedChannels = activeChannels.filter((c) => c.status === "connected");
+  const latestChannel = [...shownMessages].reverse().find((m) => m.channel_id)?.channel_id;
+  const sendChannelId = scopedChannel ?? channelSelections[threadKey] ?? latestChannel
+    ?? (loaded && !threadError && connectedChannels.length === 1 ? connectedChannels[0].id : "");
+  const maySend = loaded && !threadError && connectedChannels.some((c) => c.id === sendChannelId);
+  const draftKey = JSON.stringify([threadKey, sendChannelId]);
+  const destinationKey = JSON.stringify([org.id, activeId, sendChannelId]);
+  const text = threadKey && sendChannelId ? (drafts[draftKey] ?? "") : "";
+  const sending = sendingDestinations.includes(destinationKey);
+  function setText(next: string) {
+    if (!threadKey || !sendChannelId) return;
+    if (next && !scopedChannel && !channelSelections[threadKey]) {
+      setChannelSelections((prev) => ({ ...prev, [threadKey]: sendChannelId }));
+    }
+    setDrafts((prev) => ({ ...prev, [draftKey]: next }));
+  }
+  function setSendChannelId(id: string) {
+    if (!threadKey || scopedChannel || !connectedChannels.some((c) => c.id === id)) return;
+    setChannelSelections((prev) => ({ ...prev, [threadKey]: id }));
+  }
+
   // Equipe (atribuição) e respostas rápidas
   const { data: members } = useQuery({
-    queryKey: ["org-members"],
+    queryKey: ["inbox-org-members", org.id],
     queryFn: async () => {
-      const { data } = await supabase.from("org_members").select("user_id,role,display_name").order("created_at");
+      const { data } = await supabase.from("org_members").select("user_id,role,display_name").eq("org_id", org.id).order("created_at");
       return (data ?? []) as Member[];
     },
   });
   const { data: quickReplies } = useQuery({
-    queryKey: ["quick-replies"],
+    queryKey: ["inbox-quick-replies", org.id],
     queryFn: async () => {
-      const { data } = await supabase.from("quick_replies").select("id,shortcut,content").order("shortcut");
+      const { data } = await supabase.from("quick_replies").select("id,shortcut,content").eq("org_id", org.id).order("shortcut");
       return (data ?? []) as QuickReply[];
     },
   });
@@ -141,101 +170,102 @@ export function InboxClient() {
   }, []);
 
   const loadConversations = useCallback(async () => {
-    const { data } = await supabase
+    const request = ++listRequest.current.sequence;
+    const { data, error } = await supabase
       .from("patients")
       .select("id,name,phone,tags,assigned_to,treatment_interest,source,clinicorp_status,clinicorp_amount,created_at,last_message_at")
+      .eq("org_id", org.id)
       .order("last_message_at", { ascending: false, nullsFirst: false })
       .limit(350);
+    if (request !== listRequest.current.sequence || error) return;
     const list = (data ?? []) as Conversation[];
     setConvs((prev) => {
       const currentActive = activeIdRef.current ? prev.find((c) => c.id === activeIdRef.current) : null;
-      if (currentActive && !list.some((c) => c.id === currentActive.id)) {
-        return [currentActive, ...list];
-      }
+      if (currentActive && !list.some((c) => c.id === currentActive.id)) return [currentActive, ...list];
       return list;
     });
-
+    const previewByChannel = new Map<string, Map<string, LastMessage>>();
     if (list.length > 0) {
       const ids = list.slice(0, 150).map((c) => c.id);
-      const { data: msgChs } = await supabase
+      const { data: msgChs, error: previewError } = await supabase
         .from("messages")
-        .select("patient_id,channel_id")
+        .select("patient_id,channel_id,direction,content,message_type,created_at")
+        .eq("org_id", org.id)
         .in("patient_id", ids)
         .not("channel_id", "is", null)
         .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
         .limit(2000);
-      const map: Record<string, string[]> = {};
-      for (const row of msgChs ?? []) {
-        const pid = row.patient_id as string;
-        const cid = row.channel_id as string;
-        if (!map[pid]) map[pid] = [];
-        if (!map[pid].includes(cid)) map[pid].push(cid);
+      if (request !== listRequest.current.sequence) return;
+      if (!previewError) {
+        for (const row of (msgChs ?? []) as (LastMessage & { channel_id: string })[]) {
+          if (!row.channel_id) continue;
+          const preview = previewByChannel.get(row.channel_id) ?? new Map<string, LastMessage>();
+          if (!preview.has(row.patient_id)) preview.set(row.patient_id, row);
+          previewByChannel.set(row.channel_id, preview);
+        }
+        setLastByChannel(previewByChannel);
       }
-      setPatientChannels(map);
+    } else {
+      setLastByChannel(previewByChannel);
     }
-  }, [supabase]);
+  }, [supabase, org.id]);
 
-  useEffect(() => { loadConversations(); }, [loadConversations]);
+  useEffect(() => {
+    let cancelled = false;
+    const requests = listRequest.current;
+    queueMicrotask(() => { if (!cancelled) void loadConversations(); });
+    return () => { cancelled = true; requests.sequence++; };
+  }, [loadConversations]);
 
   useEffect(() => {
     const p = searchParams.get("p");
-    if (p) { setActiveId(p); setMobilePane("chat"); }
+    if (!p) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setChannelFilter("all"); setActiveId(p); setMobilePane("chat");
+      setTagInput(""); setNewTaskOpen(false); setPanelPatientId(null);
+    });
+    return () => { cancelled = true; };
   }, [searchParams]);
 
-  // Histórico da conversa ativa
+  const loadThread = useCallback(async (patientId: string, channelId: string | null) => {
+    let query = supabase.from("messages").select(MESSAGE_COLUMNS)
+      .eq("org_id", org.id).eq("patient_id", patientId);
+    if (channelId) query = query.eq("channel_id", channelId);
+    const result = await query.order("created_at", { ascending: false }).order("id", { ascending: false }).limit(1000);
+    return { rows: ((result.data ?? []) as Message[]).slice().reverse(), error: result.error };
+  }, [org.id, supabase]);
+
+  // Tanto consultas iniciais quanto respostas atrasadas preservam o escopo da caixa e do destinatário.
   useEffect(() => {
     if (!activeId) return;
     let cancelled = false;
     (async () => {
-      // Garantir que o paciente selecionado via ?p= esteja na lista convs mesmo se for antigo
-      const { data: pat } = await supabase
-        .from("patients")
+      const { data: pat } = await supabase.from("patients")
         .select("id,name,phone,tags,assigned_to,treatment_interest,source,clinicorp_status,clinicorp_amount,created_at,last_message_at")
-        .eq("id", activeId)
-        .maybeSingle();
-      if (!cancelled && pat) {
-        setConvs((prev) => (prev.some((c) => c.id === pat.id) ? prev : [pat as Conversation, ...prev]));
-      }
+        .eq("org_id", org.id).eq("id", activeId).maybeSingle();
+      if (cancelled) return;
+      if (pat) setConvs((prev) => prev.some((c) => c.id === pat.id) ? prev : [pat as Conversation, ...prev]);
 
-      const { data } = await supabase
-        .from("messages")
-        .select(MESSAGE_COLUMNS)
-        .eq("patient_id", activeId)
-        .order("created_at", { ascending: true })
-        .limit(1000);
-      if (!cancelled) {
-        const rows = (data ?? []) as Message[];
-        setMessages(rows);
-        setLoadedFor(activeId);
-        loadedForRef.current = activeId;
-        const lastWithCh = [...rows].reverse().find((m) => m.channel_id);
-        if (lastWithCh?.channel_id) {
-          setSendChannelId(lastWithCh.channel_id);
-        } else if (channelFilter !== "all") {
-          setSendChannelId(channelFilter);
-        } else if (activeChannels[0]?.id) {
-          setSendChannelId(activeChannels[0].id);
-        }
-
-        // Se não houver mensagens no banco mas o paciente tiver telefone, busca histórico na VPS automaticamente
-        if (rows.length === 0 && pat?.phone) {
-          const { data: syncRes } = await supabase.functions.invoke("evolution-proxy", {
-            body: { action: "sync_history", payload: { patient_id: activeId, phone: pat.phone, org_id: org.id } },
-          });
-          if (!cancelled && (syncRes?.synced ?? 0) > 0) {
-            const { data: refreshed } = await supabase
-              .from("messages")
-              .select(MESSAGE_COLUMNS)
-              .eq("patient_id", activeId)
-              .order("created_at", { ascending: true })
-              .limit(1000);
-            if (!cancelled && refreshed) setMessages(refreshed as Message[]);
-          }
+      const { rows, error } = await loadThread(activeId, scopedChannel);
+      if (cancelled) return;
+      setThread({ key: threadKey, rows, error: Boolean(error) });
+      // A sincronização importa por telefone, de todas as caixas. Só disparar implicitamente em Todos.
+      if (!error && !scopedChannel && rows.length === 0 && pat?.phone) {
+        const { data: syncRes } = await supabase.functions.invoke("evolution-proxy", {
+          body: { action: "sync_history", payload: { patient_id: activeId, phone: pat.phone, org_id: org.id } },
+        });
+        if (cancelled || (syncRes?.synced ?? 0) === 0) return;
+        const refreshed = await loadThread(activeId, scopedChannel);
+        if (!cancelled && !refreshed.error) {
+          setThread((prev) => prev?.key === threadKey ? { key: threadKey, rows: mergeMessages(prev.rows, refreshed.rows) } : prev);
         }
       }
     })();
     return () => { cancelled = true; };
-  }, [activeId, supabase, channelFilter, activeChannels, org.id]);
+  }, [activeId, threadKey, scopedChannel, supabase, org.id, loadThread]);
 
   // Realtime: setAuth ANTES de subscrever (senão falha em silêncio sob RLS).
   // Mesmo padrão da Fila: tópico único por montagem e cancelamento durante o await, para não vazar canal
@@ -265,17 +295,14 @@ export function InboxClient() {
           "postgres_changes",
           { event: "*", schema: "public", table: "crm_messages" },
           (payload) => {
-            const row = payload.new as Message;
-            // só entra na lista se ela já é a da conversa aberta (nunca na de outro paciente)
-            if (row && row.patient_id === activeIdRef.current && row.patient_id === loadedForRef.current) {
-              setMessages((prev) => {
-                const idx = prev.findIndex((m) => m.id === row.id);
-                if (idx >= 0) {
-                  const copy = [...prev];
-                  copy[idx] = row;
-                  return copy;
-                }
-                return [...prev, row];
+            const row = payload.new as Message & { org_id?: string };
+            if (row?.id && row.org_id === org.id) {
+              setThread((prev) => {
+                if (!prev || prev.error) return prev;
+                const allKey = JSON.stringify([org.id, row.patient_id, null]);
+                const channelKey = JSON.stringify([org.id, row.patient_id, row.channel_id ?? null]);
+                if (prev.key !== allKey && prev.key !== channelKey) return prev;
+                return { key: prev.key, rows: mergeMessages(prev.rows, [row]) };
               });
             }
             scheduleReload(payload.eventType === "INSERT");
@@ -287,18 +314,21 @@ export function InboxClient() {
   }, [supabase, loadConversations, qc, org.id]);
 
   async function send() {
-    if (!text.trim() || !activeId || sending) return;
+    if (!text.trim() || !activeId || !maySend || pendingSends.current.has(destinationKey)) return;
     const conv = convs.find((c) => c.id === activeId);
     if (!conv?.phone) { toast.error("Paciente sem telefone"); return; }
     const content = text.trim();
-    setSending(true);
+    pendingSends.current.add(destinationKey);
+    // Mesmo em Todos, um envio (e seu eventual rascunho de retry) fica preso ao canal confirmado.
+    if (!scopedChannel) setChannelSelections((prev) => ({ ...prev, [threadKey]: sendChannelId }));
+    setSendingDestinations((prev) => [...prev, destinationKey]);
     setText("");
     try {
       const { data: sendRes, error: fnErr } = await supabase.functions.invoke("whatsapp-send", {
         body: {
           patient_id: activeId,
           text: content,
-          channel_id: sendChannelId || undefined,
+          channel_id: sendChannelId,
         },
       });
       if (fnErr || sendRes?.error) {
@@ -307,14 +337,18 @@ export function InboxClient() {
       }
 
       const inserted = sendRes?.message;
-      if (inserted) {
-        setMessages((prev) => (prev.some((m) => m.id === inserted.id) ? prev : [...prev, inserted as Message]));
+      if (inserted?.patient_id === activeId && inserted?.channel_id === sendChannelId) {
+        setThread((prev) => prev?.key === threadKey
+          ? { key: threadKey, rows: mergeMessages(prev.rows, [inserted as Message]) }
+          : prev);
       }
     } catch (e) {
       toast.error("Não foi possível enviar", { description: String((e as Error).message) });
-      setText(content);
+      // Não sobrescreve um novo rascunho que o operador tenha digitado durante o envio.
+      setDrafts((prev) => prev[draftKey] ? prev : { ...prev, [draftKey]: content });
     } finally {
-      setSending(false);
+      pendingSends.current.delete(destinationKey);
+      setSendingDestinations((prev) => prev.filter((key) => key !== destinationKey));
     }
   }
 
@@ -331,13 +365,11 @@ export function InboxClient() {
         body: { action: "sync_history", payload: { patient_id: activeId, phone: conv.phone, org_id: org.id } },
       });
       if (error || res?.error) throw new Error(res?.error ?? error?.message ?? "Erro ao sincronizar");
-      const { data: refreshed } = await supabase
-        .from("messages")
-        .select(MESSAGE_COLUMNS)
-        .eq("patient_id", activeId)
-        .order("created_at", { ascending: true })
-        .limit(1000);
-      if (refreshed) setMessages(refreshed as Message[]);
+      const refreshed = await loadThread(activeId, scopedChannel);
+      if (refreshed.error) throw refreshed.error;
+      setThread((prev) => prev?.key === threadKey
+        ? { key: threadKey, rows: mergeMessages(prev.rows, refreshed.rows) }
+        : prev);
       toast.success(`Histórico sincronizado (${res?.found ?? 0} mensagens encontradas na VPS)`, { id: tId });
     } catch (e) {
       toast.error("Não foi possível puxar o histórico", { id: tId, description: String((e as Error).message) });
@@ -346,12 +378,12 @@ export function InboxClient() {
 
   // Vira tarefa "demanda"; sem messageId usa a última mensagem recebida da conversa.
   async function turnIntoDemand(messageId?: string) {
-    if (!activeId || creatingDemand) return;
+    if (!activeId || !loaded || threadError || creatingDemand) return;
     const patient = convs.find((c) => c.id === activeId);
-    const loaded = loadedFor === activeId ? messages : [];
     const source = messageId
-      ? loaded.find((m) => m.id === messageId)
-      : [...loaded].reverse().find((m) => m.direction !== "outbound");
+      ? shownMessages.find((m) => m.id === messageId)
+      : [...shownMessages].reverse().find((m) => m.direction !== "outbound");
+    if (messageId && !source) return;
     const front = org.front ?? "recepcao";
     const dueAt = demandDueAt(new Date(), front, org.settings);
     setCreatingDemand(true);
@@ -374,7 +406,7 @@ export function InboxClient() {
   // --- Tags / atribuição ---
   async function patchPatient(patch: Record<string, unknown>, okMsg: string) {
     if (!activeId) return;
-    const { error } = await supabase.from("patients").update(patch).eq("id", activeId);
+    const { error } = await supabase.from("patients").update(patch).eq("org_id", org.id).eq("id", activeId);
     if (error) { toast.error("Erro ao salvar"); return; }
     toast.success(okMsg);
     loadConversations();
@@ -416,16 +448,16 @@ export function InboxClient() {
     else {
       toast.success("Resposta rápida criada");
       setQrForm({ shortcut: "", content: "" });
-      qc.invalidateQueries({ queryKey: ["quick-replies"] });
+      qc.invalidateQueries({ queryKey: ["inbox-quick-replies", org.id] });
     }
   }
   async function deleteQuickReply(id: string) {
-    await supabase.from("quick_replies").delete().eq("id", id);
-    qc.invalidateQueries({ queryKey: ["quick-replies"] });
+    await supabase.from("quick_replies").delete().eq("org_id", org.id).eq("id", id);
+    qc.invalidateQueries({ queryKey: ["inbox-quick-replies", org.id] });
   }
 
   // Painéis da equipe (um por canal) com a contagem de "aguardando resposta"; a busca só filtra a lista.
-  const panels = useMemo(() => buildPanels(activeChannels, convs, patientChannels, lastBy), [activeChannels, convs, patientChannels, lastBy]);
+  const panels = useMemo(() => buildPanels(activeChannels, convs, lastByChannel), [activeChannels, convs, lastByChannel]);
   const allAwaiting = useMemo(() => countAwaiting(convs, lastBy), [convs, lastBy]);
   const filteredConvs = useMemo(() => {
     const base = channelFilter === "all" ? convs : panels.find((p) => p.id === channelFilter)?.convs ?? [];
@@ -434,7 +466,6 @@ export function InboxClient() {
   }, [convs, panels, channelFilter, search]);
 
   const active = convs.find((c) => c.id === activeId);
-  const shownMessages = activeId && loadedFor === activeId ? messages : [];
   const memberName = (uid: string | null) =>
     (members ?? []).find((m) => m.user_id === uid)?.display_name ?? "Sem atendente";
   const nextTask = useMemo(
@@ -450,7 +481,15 @@ export function InboxClient() {
     const ch = channelMap.get(channelId);
     return ch ? { label: channelLabel(ch), color: "#a5b4fc" } : null;
   };
-  const openConversation = (id: string) => { setActiveId(id); setMobilePane("chat"); };
+  const openConversation = (id: string) => {
+    if (id !== activeId) { setTagInput(""); setNewTaskOpen(false); setPanelPatientId(null); }
+    setActiveId(id); setMobilePane("chat");
+  };
+  const changePanel = (id: string) => {
+    if (id === channelFilter) return;
+    setChannelFilter(id); setActiveId(null); setMobilePane("list");
+    setTagInput(""); setNewTaskOpen(false); setPanelPatientId(null);
+  };
 
   return (
     <div className="flex h-[calc(100dvh-160px)] min-h-0 min-w-0 flex-col gap-3">
@@ -459,15 +498,15 @@ export function InboxClient() {
       {activeChannels.length > 0 && (
         <div className={`${mobilePane === "list" ? "block" : "hidden"} min-w-0 lg:block`}>
           <PanelSelector
-            panels={panels} allAwaiting={allAwaiting} value={channelFilter} onChange={setChannelFilter}
+            panels={panels} allAwaiting={allAwaiting} value={channelFilter} onChange={changePanel}
             board={board} onBoardChange={setBoard}
           />
         </div>
       )}
       {board && (
         <TeamBoard
-          panels={panels} lastBy={lastBy} now={now}
-          onOpen={(id, panelId) => { setChannelFilter(panelId); setBoard(false); openConversation(id); }}
+          panels={panels} now={now}
+          onOpen={(id, panelId) => { changePanel(panelId); setBoard(false); openConversation(id); }}
         />
       )}
       <div className={`relative flex min-h-0 min-w-0 flex-1 gap-3 ${board ? "lg:hidden" : ""}`}>
@@ -484,8 +523,8 @@ export function InboxClient() {
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto">
           <ConversationList
-            items={filteredConvs} lastBy={lastBy} now={now} activeId={activeId} onSelect={openConversation}
-            panelOf={channelFilter === "all" ? (id) => panelOf(patientChannels[id]?.[0]) : undefined}
+            items={filteredConvs} lastBy={scopedChannel ? lastByChannel.get(scopedChannel) ?? new Map() : lastBy}
+            now={now} activeId={activeId} onSelect={openConversation}
             empty={search.trim() ? "Nenhuma conversa encontrada." : "Nenhuma conversa neste painel."}
           />
         </div>
@@ -505,25 +544,28 @@ export function InboxClient() {
           <>
             <ChatHeader
               patient={active} nextTask={nextTask} now={now}
+              inboxLabel={scopedChannel ? (panelOf(scopedChannel)?.label ?? "Caixa selecionada") : "Todos os canais"}
               onBack={() => setMobilePane("list")} onOpenPatient={() => setPanelPatientId(active.id)}
               onDefineNext={() => setNewTaskOpen(true)} onSync={syncPatientHistory}
               onToggleDetails={() => { setShowPanel((v) => !v); setMobilePane("details"); }}
             >
-              <Button variant="outline" size="sm" onClick={() => turnIntoDemand()} disabled={creatingDemand}>
+              <Button variant="outline" size="sm" onClick={() => turnIntoDemand()} disabled={!loaded || threadError || creatingDemand}>
                 <ClipboardList className="h-4 w-4" />
                 <span className="hidden 2xl:inline">Virar demanda</span>
                 <span className="sr-only 2xl:hidden">Virar demanda</span>
               </Button>
             </ChatHeader>
             <MessageThread
-              key={active.id} messages={shownMessages} loading={loadedFor !== active.id} now={now} contactName={active.name}
+              key={threadKey} messages={shownMessages} loading={!loaded} error={threadError} now={now} contactName={active.name}
+              showAllChannels={!scopedChannel}
               senderOf={panelOf} onDemand={(id) => turnIntoDemand(id)} demandDisabled={creatingDemand}
             />
             <ChatComposer
-              inputRef={inputRef} text={text} setText={setText} onSend={send} sending={sending}
+              inputRef={inputRef} text={text} setText={setText} onSend={send} sending={sending} maySend={maySend}
               suggestions={qrFiltered} onOpenQuickReplies={() => setQrOpen(true)}
-              channels={activeChannels.map((ch) => ({ id: ch.id, label: channelLabel(ch), color: panelOf(ch.id)?.color ?? "#9ca3af" }))}
-              channelId={sendChannelId} onChannel={setSendChannelId}
+              channels={(scopedChannel ? activeChannels.filter((ch) => ch.id === scopedChannel) : connectedChannels)
+                .map((ch) => ({ id: ch.id, label: channelLabel(ch), color: panelOf(ch.id)?.color ?? "#9ca3af" }))}
+              channelId={sendChannelId} onChannel={setSendChannelId} channelLocked={Boolean(scopedChannel)}
             />
           </>
         )}

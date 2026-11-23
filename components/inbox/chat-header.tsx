@@ -7,8 +7,8 @@ import { Button } from "@/components/ui/button";
 import { AlertTriangle, ArrowLeft, CalendarClock, PanelRight, RefreshCw } from "lucide-react";
 import { ContactAvatar } from "./contact-avatar";
 
-export function ChatHeader({ patient, nextTask, now, onBack, onOpenPatient, onDefineNext, onSync, onToggleDetails, children }: {
-  patient: { id: string; name: string; phone: string | null }; nextTask: Task | null; now: Date | null;
+export function ChatHeader({ patient, nextTask, now, inboxLabel, onBack, onOpenPatient, onDefineNext, onSync, onToggleDetails, children }: {
+  patient: { id: string; name: string; phone: string | null }; nextTask: Task | null; now: Date | null; inboxLabel: string;
   onBack: () => void; onOpenPatient: () => void; onDefineNext: () => void; onSync: () => void; onToggleDetails: () => void;
   children?: React.ReactNode;
 }) {
@@ -31,7 +31,8 @@ export function ChatHeader({ patient, nextTask, now, onBack, onOpenPatient, onDe
         >
           {patient.name}
         </button>
-        {/* segunda linha única: telefone + próxima ação; o texto inteiro fica no title */}
+        <p className="truncate text-[11px] font-medium text-primary">{inboxLabel}</p>
+        {/* terceira linha única: telefone + próxima ação; o texto inteiro fica no title */}
         <div className="flex min-w-0 items-center gap-2 text-xs">
           <p title={line2} className={`flex min-w-0 items-center gap-1.5 whitespace-nowrap ${nextTask ? (overdue ? "text-red-400" : "text-muted-foreground") : "text-amber-400"}`}>
             <span className="shrink-0 text-muted-foreground">{phone}</span>
@@ -49,7 +50,7 @@ export function ChatHeader({ patient, nextTask, now, onBack, onOpenPatient, onDe
         </div>
       </div>
       <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
-        <Button variant="outline" size="sm" onClick={onSync} title="Puxar histórico completo da VPS" aria-label="Histórico">
+        <Button variant="outline" size="sm" onClick={onSync} title="Sincronizar histórico do contato; a caixa atual não muda" aria-label="Histórico">
           <RefreshCw className="h-3.5 w-3.5" />
           <span className="hidden 2xl:inline">Histórico</span>
         </Button>

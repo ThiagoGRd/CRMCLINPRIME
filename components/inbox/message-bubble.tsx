@@ -37,7 +37,7 @@ export function MessageBubble({ message, first, sender, contactName, onDemand, d
         style={{ backgroundColor: bg }}
       >
         {first && <Tail out={out} color={bg} />}
-        {out && first && sender && (
+        {first && sender && (
           <p className="mb-0.5 text-[12px] font-semibold" style={{ color: sender.color }}>{sender.label}</p>
         )}
         {kind === "text"
@@ -62,8 +62,8 @@ export function MessageBubble({ message, first, sender, contactName, onDemand, d
 
 const prefersReducedMotion = () => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
 
-export function MessageThread({ messages, loading, now, contactName, senderOf, onDemand, demandDisabled }: {
-  messages: InboxMessage[]; loading: boolean; now: Date | null; contactName: string;
+export function MessageThread({ messages, loading, error, now, contactName, senderOf, onDemand, demandDisabled, showAllChannels }: {
+  messages: InboxMessage[]; loading: boolean; error: boolean; showAllChannels: boolean; now: Date | null; contactName: string;
   senderOf: (channelId?: string | null) => SenderLabel; onDemand: (id: string) => void; demandDisabled: boolean;
 }) {
   // montado de novo a cada conversa (key no pai): o primeiro lote pula direto para o fim
@@ -110,17 +110,24 @@ export function MessageThread({ messages, loading, now, contactName, senderOf, o
             <p role="status" className="mx-auto mb-6 rounded-lg bg-[#1a1d30]/90 px-4 py-2 text-center text-xs text-muted-foreground motion-safe:animate-pulse">
               Carregando mensagens...
             </p>
+          ) : error ? (
+            <p role="alert" className="mx-auto mb-6 rounded-lg bg-[#1a1d30]/90 px-4 py-2 text-center text-xs text-muted-foreground">
+              Não foi possível carregar as mensagens. Tente reabrir a conversa.
+            </p>
           ) : messages.length === 0 && (
             <p className="mx-auto mb-6 rounded-lg bg-[#1a1d30]/90 px-4 py-2 text-center text-xs text-muted-foreground">
               Nenhuma mensagem ainda.
             </p>
           )}
-          {!loading && messages.map((m, i) => {
+          {!loading && !error && messages.map((m, i) => {
             const prev = messages[i - 1];
             const day = dayKey(m.created_at);
             const newDay = !prev || dayKey(prev.created_at) !== day;
             const first = newDay || prev.direction !== m.direction
-              || (m.direction === "outbound" && (prev.channel_id ?? null) !== (m.channel_id ?? null));
+              || ((showAllChannels || m.direction === "outbound") && (prev.channel_id ?? null) !== (m.channel_id ?? null));
+            const sender = showAllChannels
+              ? senderOf(m.channel_id) ?? { label: "Canal não identificado", color: "#9ca3af" }
+              : m.direction === "outbound" ? senderOf(m.channel_id) : null;
             return (
               <Fragment key={m.id}>
                 {newDay && (
@@ -131,7 +138,7 @@ export function MessageThread({ messages, loading, now, contactName, senderOf, o
                   </div>
                 )}
                 <MessageBubble
-                  message={m} first={first} sender={m.direction === "outbound" ? senderOf(m.channel_id) : null}
+                  message={m} first={first} sender={sender}
                   contactName={contactName} onDemand={onDemand} demandDisabled={demandDisabled} afterSeparator={newDay}
                 />
               </Fragment>

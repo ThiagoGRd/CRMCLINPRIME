@@ -15,7 +15,7 @@ const EXTRA_COLORS = ["#34d399", "#f472b6", "#60a5fa", "#fb923c"];
 
 export type ChannelLike = { id: string; instance_name: string; display_name: string; status: string; config: { display_phone?: string } | null };
 export type TeamPanel<C extends ConversationSummary = ConversationSummary> = {
-  id: string; label: string; color: string; connected: boolean; phone: string | null; convs: C[]; awaiting: number;
+  id: string; label: string; color: string; connected: boolean; phone: string | null; convs: C[]; awaiting: number; lastBy: Map<string, LastMessage>;
 };
 
 export const channelLabel = (ch: ChannelLike) => SHORT_CHANNEL_LABEL[ch.instance_name] ?? ch.display_name;
@@ -26,11 +26,14 @@ export function countAwaiting(convs: ConversationSummary[], lastBy: Map<string, 
 
 // Um painel por canal conectado; a conversa entra no painel de cada canal por onde já trocou mensagem.
 export function buildPanels<C extends ConversationSummary>(
-  channels: ChannelLike[], convs: C[], patientChannels: Record<string, string[]>, lastBy: Map<string, LastMessage>,
+  channels: ChannelLike[], convs: C[], lastByChannel: Map<string, Map<string, LastMessage>>,
 ): TeamPanel<C>[] {
   let extra = 0;
+  const contacts = new Map(convs.map((c) => [c.id, c]));
   return channels.map((ch) => {
-    const inPanel = convs.filter((c) => (patientChannels[c.id] ?? []).includes(ch.id));
+    const lastBy = lastByChannel.get(ch.id) ?? new Map<string, LastMessage>();
+    // A inserção no mapa segue a ordem decrescente das mensagens desta caixa, não a do histórico geral.
+    const inPanel = [...lastBy.keys()].flatMap((id) => { const contact = contacts.get(id); return contact ? [contact] : []; });
     return {
       id: ch.id,
       label: channelLabel(ch),
@@ -39,6 +42,7 @@ export function buildPanels<C extends ConversationSummary>(
       phone: ch.config?.display_phone ?? null,
       convs: inPanel,
       awaiting: countAwaiting(inPanel, lastBy),
+      lastBy,
     };
   });
 }
@@ -94,8 +98,8 @@ export function PanelSelector({ panels, allAwaiting, value, onChange, board, onB
   );
 }
 
-export function TeamBoard({ panels, lastBy, now, onOpen }: {
-  panels: TeamPanel[]; lastBy: Map<string, LastMessage>; now: Date | null; onOpen: (convId: string, panelId: string) => void;
+export function TeamBoard({ panels, now, onOpen }: {
+  panels: TeamPanel[]; now: Date | null; onOpen: (convId: string, panelId: string) => void;
 }) {
   return (
     <div className="hidden min-h-0 flex-1 auto-cols-[minmax(300px,1fr)] grid-flow-col gap-4 overflow-x-auto lg:grid">
@@ -144,7 +148,7 @@ export function TeamBoard({ panels, lastBy, now, onOpen }: {
             </header>
             <div className="relative min-h-0 flex-1 overflow-y-auto border-t border-white/[0.06]">
               <ConversationList
-                compact items={p.convs} lastBy={lastBy} now={now} activeId={null}
+                compact items={p.convs} lastBy={p.lastBy} now={now} activeId={null}
                 onSelect={(id) => onOpen(id, p.id)} empty="Nenhuma conversa neste painel."
               />
             </div>

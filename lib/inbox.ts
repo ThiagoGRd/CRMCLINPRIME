@@ -112,3 +112,11 @@ export function avatarColor(seed: string): string {
   for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) | 0;
   return AVATAR_PALETTE[Math.abs(h) % AVATAR_PALETTE.length];
 }
+
+
+// Retornos de envio e eventos podem chegar fora de ordem.
+export function mergeMessages(old: InboxMessage[], incoming: InboxMessage[]): InboxMessage[] {
+  const byId = new Map(old.map((m) => [m.id, m]));
+  for (const m of incoming) byId.set(m.id, m);
+  return [...byId.values()].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id)).slice(-1000);
+}

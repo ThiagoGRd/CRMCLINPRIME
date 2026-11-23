@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-require-imports -- Executes actual Inbox route effect with in-memory hook dependencies. */
 const test=require('node:test');const assert=require('node:assert/strict');const Module=require('node:module');const React=require('react');
-test('actual Inbox routed patient effect opens mobile chat for initial and later Atender links',()=>{
+test('actual Inbox routed patient effect opens mobile chat for initial and later Atender links',async()=>{
  const state=[];let cursor=0;let effects=[];let params=new URLSearchParams('p=fictional-patient-one');const originalLoad=Module._load;
  const ui=new Proxy({},{get:(_,key)=>String(key)});
  Module._load=function(name,...rest){
@@ -29,9 +29,9 @@ test('actual Inbox routed patient effect opens mobile chat for initial and later
   function find(node,type){if(!React.isValidElement(node))return; if(node.type===type)return node;for(const child of React.Children.toArray(node.props.children)){const found=find(child,type);if(found)return found}}
   const render=()=>{cursor=0;effects=[];return InboxClient()};
   assert.equal(find(render(),InboxMobileNavigation).props.view,'list');
-  effects.find(effect=>effect.deps?.[0]===params).fn();assert.equal(find(render(),InboxMobileNavigation).props.view,'chat');
+  effects.find(effect=>effect.deps?.[0]===params).fn();await Promise.resolve();assert.equal(find(render(),InboxMobileNavigation).props.view,'chat');
   // A user can return to the list; a later routed selection must reopen chat.
-  find(render(),InboxMobileNavigation).props.onChange('list');params=new URLSearchParams('p=fictional-patient-two');render();effects.find(effect=>effect.deps?.[0]===params).fn();assert.equal(find(render(),InboxMobileNavigation).props.view,'chat');
-  find(render(),InboxMobileNavigation).props.onChange('list');params=new URLSearchParams();render();effects.find(effect=>effect.deps?.[0]===params).fn();assert.equal(find(render(),InboxMobileNavigation).props.view,'list');
+  find(render(),InboxMobileNavigation).props.onChange('list');params=new URLSearchParams('p=fictional-patient-two');render();effects.find(effect=>effect.deps?.[0]===params).fn();await Promise.resolve();assert.equal(find(render(),InboxMobileNavigation).props.view,'chat');
+  find(render(),InboxMobileNavigation).props.onChange('list');params=new URLSearchParams();render();effects.find(effect=>effect.deps?.[0]===params).fn();await Promise.resolve();assert.equal(find(render(),InboxMobileNavigation).props.view,'list');
  }finally{Module._load=originalLoad;delete require.cache[path]}
 });
