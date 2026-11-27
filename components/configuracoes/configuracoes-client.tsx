@@ -11,12 +11,13 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
+import { Textarea } from "@/components/ui/textarea";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { FRONTS, type Front } from "@/lib/tasks";
 import { inviteMember, updateMember } from "@/lib/team";
 import { STAGE_FALLBACK_COLORS } from "@/lib/funil";
-import { Plus, Trash2, ArrowUp, ArrowDown, Save } from "lucide-react";
+import { Plus, Trash2, ArrowUp, ArrowDown, Save, AlertTriangle } from "lucide-react";
 import { toast } from "sonner";
 
 type Stage = { id: string; name: string; position: number; color: string | null };
@@ -25,12 +26,79 @@ const NO_FRONT = "none";
 const frontLabel = (f: Front | null) => FRONTS.find((x) => x.key === f)?.label ?? "Sem frente";
 type FunnelFilter = { creator_ids?: string[]; include_api?: boolean; categories?: string[] };
 
+const DEFAULT_COMPARECEU_IDS = "5042370073067520, 5859874752167936, 5989519816392704, 4998570332127232";
+const DEFAULT_FALTOU_IDS = "6239752731230208";
+const DEFAULT_LGPD_OPT_OUT_MSG =
+  "Entendido! Você não receberá mais mensagens automáticas promocionais ou de lembrete por aqui. Caso precise agendar, basta nos chamar.";
+
 export function ConfiguracoesClient() {
   const org = useOrg();
   const router = useRouter();
   const qc = useQueryClient();
   const supabase = useMemo(() => createClient(), []);
   const isAdmin = org.role === "admin";
+  const orgSettingsJson = (org.settings ?? {}) as Record<string, unknown>;
+
+  // ---------- org_settings (non-secret multi-tenant table) ----------
+  const { data: orgSettingsQuery } = useQuery({
+    queryKey: ["cfg-org-settings", org.id],
+    enabled: isAdmin,
+    queryFn: async () => {
+      try {
+        const { data, error } = await supabase
+          .from("org_settings")
+          .select("key,value")
+          .eq("org_id", org.id)
+          .eq("is_secret", false);
+        if (error) return { unavailable: true, map: {} as Record<string, string> };
+        const map: Record<string, string> = {};
+        for (const r of (data ?? []) as { key: string; value: string | null }[]) {
+          if (r.value != null) map[r.key] = r.value;
+        }
+        return { unavailable: false, map };
+      } catch {
+        return { unavailable: true, map: {} as Record<string, string> };
+      }
+    },
+  });
+  const orgSettingsUnavailable = orgSettingsQuery?.unavailable ?? false;
+  const kv = useMemo(() => orgSettingsQuery?.map ?? {}, [orgSettingsQuery]);
+
+  // Helper to persist non-secret keys to org_settings (best-effort) + organizations.settings
+  async function persistSettings(
+    settingsPatch: Record<string, unknown>,
+    kvPairs: { key: string; value: string }[],
+    successMsg: string
+  ) {
+    const nextSettings = { ...(org.settings ?? {}), ...settingsPatch };
+    const { error } = await supabase.from("organizations").update({ settings: nextSettings }).eq("id", org.id);
+    if (error) {
+      toast.error("Erro ao salvar configurações (somente admins)");
+      return;
+    }
+
+    if (!orgSettingsUnavailable && kvPairs.length > 0) {
+      const rows = kvPairs.map((p) => ({
+        org_id: org.id,
+        key: p.key,
+        value: p.value,
+        is_secret: false,
+        updated_at: new Date().toISOString(),
+      }));
+      const { error: kvErr } = await supabase
+        .from("org_settings")
+        .upsert(rows, { onConflict: "org_id,key" });
+      if (kvErr) {
+        toast.warning("Salvo em organizations.settings; org_settings indisponível no banco remoto.");
+        router.refresh();
+        return;
+      }
+      qc.invalidateQueries({ queryKey: ["cfg-org-settings", org.id] });
+    }
+
+    toast.success(successMsg);
+    router.refresh();
+  }
 
   // ---------- Organização ----------
   const [orgForm, setOrgForm] = useState({
@@ -101,7 +169,7 @@ export function ConfiguracoesClient() {
   }
 
   // ---------- Regra do funil (CRC/Layla) ----------
-  const ff = ((org.settings?.funnel_filter as FunnelFilter) ?? {}) as FunnelFilter;
+  const ff = ((orgSettingsJson.funnel_filter as FunnelFilter) ?? {}) as FunnelFilter;
   const [ruleForm, setRuleForm] = useState({
     includeApi: ff.include_api ?? true,
     creators: (ff.creator_ids ?? []).join(", "),
@@ -118,6 +186,152 @@ export function ConfiguracoesClient() {
     const { error } = await supabase.from("organizations").update({ settings }).eq("id", org.id);
     if (error) toast.error("Erro ao salvar regra (só admins)");
     else { toast.success("Regra do funil salva — vale a partir do próximo sync"); router.refresh(); }
+  }
+
+  // ---------- Card 1: Agenda & Clinicorp por Clínica ----------
+  const [agendaDraft, setAgendaDraft] = useState<
+    Partial<{
+      standaloneAgenda: boolean;
+      clinicorpUrl: string;
+      clinicorpSubscriber: string;
+      clinicorpCodeLink: string;
+      clinicorpBusinessId: string;
+      clinicorpProfessionalId: string;
+      clinicorpAuth: string;
+      compareceuIds: string;
+      faltouIds: string;
+    }>
+  >({});
+
+  const agendaForm = {
+    standaloneAgenda:
+      agendaDraft.standaloneAgenda ??
+      (kv.standalone_agenda ? kv.standalone_agenda === "true" : Boolean(orgSettingsJson.standalone_agenda)),
+    clinicorpUrl:
+      agendaDraft.clinicorpUrl ?? kv.clinicorp_url ?? String(orgSettingsJson.clinicorp_url ?? ""),
+    clinicorpSubscriber:
+      agendaDraft.clinicorpSubscriber ??
+      kv.clinicorp_subscriber ??
+      String(orgSettingsJson.clinicorp_subscriber ?? ""),
+    clinicorpCodeLink:
+      agendaDraft.clinicorpCodeLink ??
+      kv.clinicorp_code_link ??
+      String(orgSettingsJson.clinicorp_code_link ?? ""),
+    clinicorpBusinessId:
+      agendaDraft.clinicorpBusinessId ??
+      kv.clinicorp_business_id ??
+      String(orgSettingsJson.clinicorp_business_id ?? ""),
+    clinicorpProfessionalId:
+      agendaDraft.clinicorpProfessionalId ??
+      kv.clinicorp_professional_id ??
+      String(orgSettingsJson.clinicorp_professional_id ?? ""),
+    clinicorpAuth: agendaDraft.clinicorpAuth ?? String(orgSettingsJson.clinicorp_auth ?? ""),
+    compareceuIds:
+      agendaDraft.compareceuIds ??
+      kv.compareceu_ids ??
+      (Array.isArray(orgSettingsJson.compareceu_ids)
+        ? (orgSettingsJson.compareceu_ids as string[]).join(", ")
+        : String(orgSettingsJson.compareceu_ids ?? DEFAULT_COMPARECEU_IDS)),
+    faltouIds:
+      agendaDraft.faltouIds ??
+      kv.faltou_ids ??
+      (Array.isArray(orgSettingsJson.faltou_ids)
+        ? (orgSettingsJson.faltou_ids as string[]).join(", ")
+        : String(orgSettingsJson.faltou_ids ?? DEFAULT_FALTOU_IDS)),
+  };
+  const setAgendaForm = (next: typeof agendaForm) => setAgendaDraft(next);
+
+  // ---------- Card 2: PIX, Google Reviews, Alertas & Meta CAPI ----------
+  const [opsDraft, setOpsDraft] = useState<
+    Partial<{
+      pixKey: string;
+      pixDefaultDeposit: string;
+      googleReviewUrl: string;
+      alertPhone: string;
+      metaPixelId: string;
+      metaCapiToken: string;
+      lgpdOptOutMessage: string;
+    }>
+  >({});
+
+  const opsForm = {
+    pixKey: opsDraft.pixKey ?? kv.pix_key ?? String(orgSettingsJson.pix_key ?? ""),
+    pixDefaultDeposit:
+      opsDraft.pixDefaultDeposit ??
+      kv.pix_default_deposit ??
+      String(orgSettingsJson.pix_default_deposit ?? "150"),
+    googleReviewUrl:
+      opsDraft.googleReviewUrl ??
+      kv.google_review_url ??
+      String(orgSettingsJson.google_review_url ?? ""),
+    alertPhone:
+      opsDraft.alertPhone ?? kv.alert_phone ?? String(orgSettingsJson.alert_phone ?? ""),
+    metaPixelId:
+      opsDraft.metaPixelId ?? kv.meta_pixel_id ?? String(orgSettingsJson.meta_pixel_id ?? ""),
+    metaCapiToken: opsDraft.metaCapiToken ?? String(orgSettingsJson.meta_capi_token ?? ""),
+    lgpdOptOutMessage:
+      opsDraft.lgpdOptOutMessage ??
+      kv.lgpd_opt_out_message ??
+      String(orgSettingsJson.lgpd_opt_out_message ?? DEFAULT_LGPD_OPT_OUT_MSG),
+  };
+  const setOpsForm = (next: typeof opsForm) => setOpsDraft(next);
+
+  async function saveAgendaClinicorp() {
+    const compareceuList = agendaForm.compareceuIds.split(",").map((s) => s.trim()).filter(Boolean);
+    const faltouList = agendaForm.faltouIds.split(",").map((s) => s.trim()).filter(Boolean);
+
+    const patch: Record<string, unknown> = {
+      standalone_agenda: agendaForm.standaloneAgenda,
+      clinicorp_url: agendaForm.clinicorpUrl.trim() || null,
+      clinicorp_subscriber: agendaForm.clinicorpSubscriber.trim() || null,
+      clinicorp_code_link: agendaForm.clinicorpCodeLink.trim() || null,
+      clinicorp_business_id: agendaForm.clinicorpBusinessId.trim() || null,
+      clinicorp_professional_id: agendaForm.clinicorpProfessionalId.trim() || null,
+      compareceu_ids: compareceuList,
+      faltou_ids: faltouList,
+    };
+    if (agendaForm.clinicorpAuth.trim()) {
+      patch.clinicorp_auth = agendaForm.clinicorpAuth.trim();
+    }
+
+    const kvPairs = [
+      { key: "standalone_agenda", value: String(agendaForm.standaloneAgenda) },
+      { key: "clinicorp_url", value: agendaForm.clinicorpUrl.trim() },
+      { key: "clinicorp_subscriber", value: agendaForm.clinicorpSubscriber.trim() },
+      { key: "clinicorp_code_link", value: agendaForm.clinicorpCodeLink.trim() },
+      { key: "clinicorp_business_id", value: agendaForm.clinicorpBusinessId.trim() },
+      { key: "clinicorp_professional_id", value: agendaForm.clinicorpProfessionalId.trim() },
+      { key: "compareceu_ids", value: compareceuList.join(",") },
+      { key: "faltou_ids", value: faltouList.join(",") },
+    ];
+
+    await persistSettings(patch, kvPairs, "Configurações de Agenda & Clinicorp salvas");
+  }
+
+  async function saveOpsSettings() {
+    const depositNum = Number(String(opsForm.pixDefaultDeposit).replace(",", "."));
+    const patch: Record<string, unknown> = {
+      pix_key: opsForm.pixKey.trim() || null,
+      pix_default_deposit: Number.isFinite(depositNum) && depositNum > 0 ? depositNum : 150,
+      google_review_url: opsForm.googleReviewUrl.trim() || null,
+      alert_phone: opsForm.alertPhone.replace(/\D/g, "") || null,
+      meta_pixel_id: opsForm.metaPixelId.trim() || null,
+      lgpd_opt_out_message: opsForm.lgpdOptOutMessage.trim() || DEFAULT_LGPD_OPT_OUT_MSG,
+    };
+    if (opsForm.metaCapiToken.trim()) {
+      patch.meta_capi_token = opsForm.metaCapiToken.trim();
+    }
+
+    const kvPairs = [
+      { key: "pix_key", value: opsForm.pixKey.trim() },
+      { key: "pix_default_deposit", value: String(patch.pix_default_deposit) },
+      { key: "google_review_url", value: opsForm.googleReviewUrl.trim() },
+      { key: "alert_phone", value: opsForm.alertPhone.replace(/\D/g, "") },
+      { key: "meta_pixel_id", value: opsForm.metaPixelId.trim() },
+      { key: "lgpd_opt_out_message", value: String(patch.lgpd_opt_out_message) },
+    ];
+
+    await persistSettings(patch, kvPairs, "Configurações de PIX, Reviews, Alertas & Meta CAPI salvas");
   }
 
   // ---------- Equipe ----------
@@ -170,6 +384,15 @@ export function ConfiguracoesClient() {
 
   return (
     <div className="max-w-3xl space-y-6">
+      {orgSettingsUnavailable && isAdmin && (
+        <Card className="flex flex-row items-start gap-3 border-amber-500/30 bg-amber-500/10 p-4 text-sm text-amber-200">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+          <div>
+            Tabela <code className="rounded bg-black/30 px-1 text-xs">org_settings</code> ainda não existe no banco remoto. As alterações continuarão sendo salvas em <code className="rounded bg-black/30 px-1 text-xs">organizations.settings</code>.
+          </div>
+        </Card>
+      )}
+
       {/* Organização */}
       <Card className="gap-4 p-6">
         <div>
@@ -193,6 +416,194 @@ export function ConfiguracoesClient() {
         <div className="flex justify-end">
           <Button onClick={saveOrg} disabled={!isAdmin} title={isAdmin ? "" : "Somente admins"}>
             <Save className="h-4 w-4" /> Salvar
+          </Button>
+        </div>
+      </Card>
+
+      {/* Agenda & Clinicorp por Clínica */}
+      <Card className="gap-4 p-6">
+        <div>
+          <div className="font-heading text-base font-bold">Agenda & Clinicorp por Clínica</div>
+          <div className="text-sm text-muted-foreground">
+            Configure credenciais isoladas desta clínica ou ative o modo standalone sem ERP externo.
+          </div>
+        </div>
+
+        <label className="flex items-center justify-between rounded-lg bg-bg-tertiary p-3">
+          <div>
+            <div className="text-sm font-medium">Modo Standalone (Agenda própria sem Clinicorp)</div>
+            <div className="text-xs text-muted-foreground">
+              Opera agendamentos e confirmações diretamente na base interna do CRM.
+            </div>
+          </div>
+          <Switch
+            checked={agendaForm.standaloneAgenda}
+            onCheckedChange={(v) => setAgendaForm({ ...agendaForm, standaloneAgenda: v })}
+          />
+        </label>
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5 sm:col-span-2">
+            <Label>Clinicorp API URL</Label>
+            <Input
+              value={agendaForm.clinicorpUrl}
+              onChange={(e) => setAgendaForm({ ...agendaForm, clinicorpUrl: e.target.value })}
+              placeholder="https://api.clinicorp.com/rest/v1"
+              disabled={agendaForm.standaloneAgenda}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Subscriber ID</Label>
+            <Input
+              value={agendaForm.clinicorpSubscriber}
+              onChange={(e) => setAgendaForm({ ...agendaForm, clinicorpSubscriber: e.target.value })}
+              placeholder="clinica_subscriber"
+              disabled={agendaForm.standaloneAgenda}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Business ID</Label>
+            <Input
+              value={agendaForm.clinicorpBusinessId}
+              onChange={(e) => setAgendaForm({ ...agendaForm, clinicorpBusinessId: e.target.value })}
+              placeholder="ID da unidade"
+              disabled={agendaForm.standaloneAgenda}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Code Link</Label>
+            <Input
+              value={agendaForm.clinicorpCodeLink}
+              onChange={(e) => setAgendaForm({ ...agendaForm, clinicorpCodeLink: e.target.value })}
+              placeholder="code_link"
+              disabled={agendaForm.standaloneAgenda}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Professional ID padrão</Label>
+            <Input
+              value={agendaForm.clinicorpProfessionalId}
+              onChange={(e) => setAgendaForm({ ...agendaForm, clinicorpProfessionalId: e.target.value })}
+              placeholder="ID do profissional avaliador"
+              disabled={agendaForm.standaloneAgenda}
+            />
+          </div>
+          <div className="space-y-1.5 sm:col-span-2">
+            <Label>Token / Authorization Clinicorp (opcional)</Label>
+            <Input
+              type="password"
+              value={agendaForm.clinicorpAuth}
+              onChange={(e) => setAgendaForm({ ...agendaForm, clinicorpAuth: e.target.value })}
+              placeholder="Basic ... ou Bearer ..."
+              disabled={agendaForm.standaloneAgenda}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Status IDs — Compareceu (compareceu_ids)</Label>
+            <Input
+              value={agendaForm.compareceuIds}
+              onChange={(e) => setAgendaForm({ ...agendaForm, compareceuIds: e.target.value })}
+              placeholder={DEFAULT_COMPARECEU_IDS}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Status IDs — Faltou (faltou_ids)</Label>
+            <Input
+              value={agendaForm.faltouIds}
+              onChange={(e) => setAgendaForm({ ...agendaForm, faltouIds: e.target.value })}
+              placeholder={DEFAULT_FALTOU_IDS}
+            />
+          </div>
+        </div>
+
+        <div className="flex justify-end">
+          <Button onClick={saveAgendaClinicorp} disabled={!isAdmin} title={isAdmin ? "" : "Somente admins"}>
+            <Save className="h-4 w-4" /> Salvar Agenda & Clinicorp
+          </Button>
+        </div>
+      </Card>
+
+      {/* PIX, Google Reviews, Alertas & Meta CAPI */}
+      <Card className="gap-4 p-6">
+        <div>
+          <div className="font-heading text-base font-bold">PIX, Google Reviews, Alertas & Meta CAPI</div>
+          <div className="text-sm text-muted-foreground">
+            Cobrança de sinal, avaliação pós-consulta, monitoramento e atribuição oficial Meta.
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label>Chave PIX da clínica</Label>
+            <Input
+              value={opsForm.pixKey}
+              onChange={(e) => setOpsForm({ ...opsForm, pixKey: e.target.value })}
+              placeholder="CNPJ, e-mail, celular ou chave aleatória"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Valor padrão de sinal (R$)</Label>
+            <Input
+              type="number"
+              min="1"
+              step="1"
+              value={opsForm.pixDefaultDeposit}
+              onChange={(e) => setOpsForm({ ...opsForm, pixDefaultDeposit: e.target.value })}
+              placeholder="150"
+            />
+          </div>
+          <div className="space-y-1.5 sm:col-span-2">
+            <Label>URL de avaliação do Google Meu Negócio (google_review_url)</Label>
+            <Input
+              value={opsForm.googleReviewUrl}
+              onChange={(e) => setOpsForm({ ...opsForm, googleReviewUrl: e.target.value })}
+              placeholder="https://g.page/r/.../review"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>WhatsApp de alertas do Health Monitor (alert_phone)</Label>
+            <Input
+              value={opsForm.alertPhone}
+              onChange={(e) => setOpsForm({ ...opsForm, alertPhone: e.target.value })}
+              placeholder="5582999999999"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label>Meta Pixel / Dataset ID (meta_pixel_id)</Label>
+            <Input
+              value={opsForm.metaPixelId}
+              onChange={(e) => setOpsForm({ ...opsForm, metaPixelId: e.target.value })}
+              placeholder="123456789012345"
+            />
+          </div>
+          <div className="space-y-1.5 sm:col-span-2">
+            <Label>Meta CAPI Access Token (opcional)</Label>
+            <Input
+              type="password"
+              value={opsForm.metaCapiToken}
+              onChange={(e) => setOpsForm({ ...opsForm, metaCapiToken: e.target.value })}
+              placeholder="EAA..."
+            />
+          </div>
+        </div>
+
+        <div className="rounded-lg border border-sky-500/25 bg-sky-500/10 p-3.5 text-xs text-sky-200/95">
+          <strong>Aviso Meta CAPI & Coexistence API:</strong> O token CAPI também pode ser provisionado como segredo seguro no Supabase Edge (<code className="rounded bg-black/30 px-1">META_CAPI_TOKEN</code> / <code className="rounded bg-black/30 px-1">org_settings</code>). Caso utilize a <strong>WhatsApp Coexistence API</strong> (app no celular + CRM simultâneos), lembre a equipe de abrir o aplicativo <strong>WhatsApp Business no celular pelo menos a cada 10–14 dias</strong> para evitar expiração da sessão espelhada.
+        </div>
+
+        <div className="space-y-1.5">
+          <Label>Mensagem automática de opt-out LGPD</Label>
+          <Textarea
+            rows={2}
+            value={opsForm.lgpdOptOutMessage}
+            onChange={(e) => setOpsForm({ ...opsForm, lgpdOptOutMessage: e.target.value })}
+            placeholder={DEFAULT_LGPD_OPT_OUT_MSG}
+          />
+        </div>
+
+        <div className="flex justify-end">
+          <Button onClick={saveOpsSettings} disabled={!isAdmin} title={isAdmin ? "" : "Somente admins"}>
+            <Save className="h-4 w-4" /> Salvar Operação & Meta CAPI
           </Button>
         </div>
       </Card>

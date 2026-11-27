@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { SyncClinicorpButton, monthRange } from "@/components/sync-clinicorp-button";
 import { createClient } from "@/lib/supabase/client";
@@ -26,6 +26,38 @@ type Metrics = {
 type Goal = Record<string, number | null | undefined>;
 type Finance = { credit: number; debit: number; net: number } | null;
 
+export type LostDealRow = {
+  lost_reason?: string | null;
+  lost_at?: string | null;
+  moved_at?: string | null;
+};
+
+export type LostReasonAgg = {
+  reason: string;
+  count: number;
+  pct: number;
+};
+
+export function aggregateLostReasons(rows: LostDealRow[]): LostReasonAgg[] {
+  const counts = new Map<string, number>();
+  let total = 0;
+
+  for (const row of rows) {
+    const trimmed = row.lost_reason?.trim() ?? "";
+    if (!trimmed) continue;
+    counts.set(trimmed, (counts.get(trimmed) ?? 0) + 1);
+    total++;
+  }
+
+  return Array.from(counts.entries())
+    .map(([reason, count]) => ({
+      reason,
+      count,
+      pct: total > 0 ? Math.round((count / total) * 100) : 0,
+    }))
+    .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason));
+}
+
 const NOW = new Date();
 
 export function MetasClient() {
@@ -38,45 +70,68 @@ export function MetasClient() {
   const [goalForm, setGoalForm] = useState<Goal>({});
   const [detail, setDetail] = useState<{ metric: string; title: string } | null>(null);
 
-  const [syncing, setSyncing] = useState(false);
-
   const { data, refetch } = useQuery({
-    queryKey: ["metas", year, month],
+    queryKey: ["metas", org.id, year, month],
     queryFn: async () => {
-      const { from: start } = monthRange(year, month);
-      const [m, g, f, ys] = await Promise.all([
+      const { from: start, to: end } = monthRange(year, month);
+      const [m, g, f, ys, lostRes] = await Promise.all([
         supabase.rpc("get_month_metrics", { p_org: org.id, p_year: year, p_month: month }),
         supabase.from("crm_goals").select("*").eq("org_id", org.id).eq("year", year).eq("month", month).maybeSingle(),
         supabase.from("crm_finance").select("credit,debit,net").eq("org_id", org.id).eq("month_start", start).maybeSingle(),
         supabase.rpc("get_year_summary", { p_org: org.id, p_year: year }),
+        supabase
+          .from("deals")
+          .select("lost_reason,lost_at,moved_at")
+          .eq("org_id", org.id)
+          .not("lost_reason", "is", null)
+          .or(`and(lost_at.gte.${start},lost_at.lt.${end}),and(lost_at.is.null,moved_at.gte.${start},moved_at.lt.${end})`)
+          .limit(2000)
+          .then(
+            (res) => res,
+            () => ({ data: null, error: { message: "unavailable" } })
+          ),
       ]);
+      const lostUnavailable = !!lostRes?.error;
+      const lostReasons = !lostUnavailable
+        ? aggregateLostReasons((lostRes?.data ?? []) as LostDealRow[])
+        : [];
+
       return {
         m: (m.data ?? {}) as Metrics,
         goal: (g.data ?? {}) as Goal,
         finance: (f.data ?? null) as Finance,
         year: (ys.data ?? []) as Metrics[],
+        lostReasons,
+        lostUnavailable,
       };
     },
   });
 
   // Sync do Clinicorp ao abrir/trocar de mês — e RECARREGA quando termina
-  // (antes o sync rodava solto e a tela continuava mostrando o número velho).
-  useEffect(() => {
-    let cancelled = false;
-    const { from, to } = monthRange(year, month);
-    setSyncing(true);
-    supabase.functions
-      .invoke("clinicorp-agenda", { body: { action: "sync_month", from, to, org_id: org.id } })
-      .then(() => { if (!cancelled) refetch(); })
-      .catch(() => {})
-      .finally(() => { if (!cancelled) setSyncing(false); });
-    return () => { cancelled = true; };
-  }, [year, month, org.id, supabase, refetch]);
+  const { isFetching: syncing } = useQuery({
+    queryKey: ["metas-sync", org.id, year, month],
+    staleTime: 60_000,
+    queryFn: async () => {
+      const { from, to } = monthRange(year, month);
+      try {
+        await supabase.functions.invoke("clinicorp-agenda", {
+          body: { action: "sync_month", from, to, org_id: org.id },
+        });
+        await refetch();
+      } catch {
+        // fallback silencioso
+      }
+      return true;
+    },
+  });
 
   const m = data?.m ?? ({} as Metrics);
   const goal = data?.goal ?? {};
   const finance = data?.finance ?? null;
   const yearData = data?.year ?? [];
+  const lostReasons = data?.lostReasons ?? [];
+  const lostUnavailable = data?.lostUnavailable ?? false;
+  const totalLost = lostReasons.reduce((sum, item) => sum + item.count, 0);
 
   async function saveGoal() {
     const payload = {
@@ -186,6 +241,46 @@ export function MetasClient() {
         </div>
       </div>
 
+      {/* Motivos de perda */}
+      <div>
+        <div className="mb-3 flex items-center justify-between">
+          <div className="font-heading text-[15px] font-bold">Motivos de perda ({MES_FULL[month - 1]})</div>
+          {totalLost > 0 && (
+            <span className="text-xs text-muted-foreground">{totalLost} negócio(s) perdido(s)</span>
+          )}
+        </div>
+        <Card className="p-5">
+          {lostUnavailable ? (
+            <div className="text-sm text-amber-300/90">
+              Relatório de motivos de perda indisponível: a coluna <code className="rounded bg-black/30 px-1 text-xs">lost_reason</code> ainda não existe no banco remoto.
+            </div>
+          ) : lostReasons.length === 0 ? (
+            <div className="text-sm text-muted-foreground">
+              Nenhum negócio perdido com motivo registrado neste mês.
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {lostReasons.map((item) => (
+                <div key={item.reason} className="space-y-1.5">
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="font-medium text-foreground">{item.reason}</span>
+                    <span className="tabular-nums text-muted-foreground">
+                      {item.count} ({item.pct}%)
+                    </span>
+                  </div>
+                  <div className="h-2 overflow-hidden rounded-full bg-white/[0.06]">
+                    <div
+                      className="h-full rounded-full bg-rose-500/80 transition-all duration-300"
+                      style={{ width: `${item.pct}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </Card>
+      </div>
+
       {/* Financeiro */}
       <div>
         <div className="mb-3 font-heading text-[15px] font-bold">Financeiro (Clinicorp)</div>
@@ -278,22 +373,44 @@ function DetailDialog({ detail, year, month, profId, onClose }: {
     ["Paciente", "Telefone", "Procedimento", "Data"];
 
   const { data, isLoading } = useQuery({
-    queryKey: ["metas-detail", detail?.metric, year, month],
+    queryKey: ["metas-detail", org.id, detail?.metric, year, month],
     enabled: !!detail,
     queryFn: async () => {
       const start = `${year}-${String(month).padStart(2, "0")}-01`;
       const end = month === 12 ? `${year + 1}-01-01` : `${year}-${String(month + 1).padStart(2, "0")}-01`;
       if (metric === "leads") {
-        const { data } = await supabase.from("patients").select("name,phone,source,created_at").gte("created_at", start).lt("created_at", end).order("created_at", { ascending: false }).limit(2000);
+        const { data } = await supabase
+          .from("patients")
+          .select("name,phone,source,created_at")
+          .eq("org_id", org.id)
+          .gte("created_at", start)
+          .lt("created_at", end)
+          .order("created_at", { ascending: false })
+          .limit(2000);
         return (data ?? []).map((r) => [r.name, formatPhoneDisplay(r.phone), r.source, formatDateBR(r.created_at)]);
       }
       if (metric === "vendas") {
-        let q = supabase.from("crm_sales").select("patient_name,amount,sale_date").gte("sale_date", start).lt("sale_date", end).order("sale_date", { ascending: false }).limit(2000);
+        let q = supabase
+          .from("crm_sales")
+          .select("patient_name,amount,sale_date")
+          .eq("org_id", org.id)
+          .gte("sale_date", start)
+          .lt("sale_date", end)
+          .order("sale_date", { ascending: false })
+          .limit(2000);
         if (profId) q = q.eq("professional_id", profId);
         const { data } = await q;
         return (data ?? []).map((r) => [r.patient_name, formatCurrency(r.amount), formatDateBR(r.sale_date)]);
       }
-      let q = supabase.from("crm_attendances").select("patient_name,phone,category,appt_date,status").eq("in_funnel", true).gte("appt_date", start).lt("appt_date", end).order("appt_date", { ascending: false }).limit(2000);
+      let q = supabase
+        .from("crm_attendances")
+        .select("patient_name,phone,category,appt_date,status")
+        .eq("org_id", org.id)
+        .eq("in_funnel", true)
+        .gte("appt_date", start)
+        .lt("appt_date", end)
+        .order("appt_date", { ascending: false })
+        .limit(2000);
       if (metric === "comparecimentos") q = q.eq("status", "compareceu");
       const { data } = await q;
       return (data ?? []).map((r) => [r.patient_name, formatPhoneDisplay(r.phone), r.category || "—", formatDateBR(r.appt_date)]);
