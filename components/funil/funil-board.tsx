@@ -17,13 +17,35 @@ import { useOrg } from "@/components/org-context";
 import { CC_BADGE, STAGE_FALLBACK_COLORS, type Lead, type Stage } from "@/lib/funil";
 import { formatCurrency, formatPhoneDisplay, MES_ABREV } from "@/lib/format";
 import { moveLeadStage } from "@/lib/funil-move";
+import { isLossStageName, isMissingDbResourceError } from "@/lib/ui-helpers";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import { PatientPanel } from "@/components/pacientes/patient-panel";
+import { Search } from "lucide-react";
 import { toast } from "sonner";
 
 const RENDER_CAP = 250;
+
+const LOSS_REASON_PRESETS = [
+  "Preço / Orçamento",
+  "Sem retorno do paciente",
+  "Fechou com concorrente",
+  "Desistiu do procedimento",
+  "Horário incompatível",
+  "Outro",
+];
 
 function ccBadge(lead: Lead) {
   const info = lead.ccStatus ? CC_BADGE[lead.ccStatus] : null;
@@ -113,7 +135,7 @@ function Column({
         )}
         {leads.length > RENDER_CAP && (
           <div className="py-2 text-center text-xs text-muted-foreground">
-            +{leads.length - RENDER_CAP} lead(s) — use a busca em Pacientes
+            +{leads.length - RENDER_CAP} lead(s) — use a busca acima
           </div>
         )}
       </div>
@@ -127,8 +149,18 @@ export function FunilBoard({
   const org = useOrg();
   const [leads, setLeads] = useState<Lead[]>(initialLeads);
   const [month, setMonth] = useState("all");
+  const [search, setSearch] = useState("");
+  const [sourceFilter, setSourceFilter] = useState("all");
   const [activeId, setActiveId] = useState<string | null>(null);
   const [panelId, setPanelId] = useState<string | null>(null);
+  const [lostPrompt, setLostPrompt] = useState<{
+    leadId: string;
+    leadName: string;
+    dealId: string | null;
+    stageName: string;
+  } | null>(null);
+  const [lostReason, setLostReason] = useState("");
+  const [savingLost, setSavingLost] = useState(false);
   const pendingMoves = useRef(new Set<string>());
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 8 } }));
@@ -140,10 +172,30 @@ export function FunilBoard({
     return Array.from(set).sort().reverse();
   }, [leads]);
 
-  const filtered = useMemo(
-    () => (month === "all" ? leads : leads.filter((l) => (l.createdAt ?? "").slice(0, 7) === month)),
-    [leads, month]
-  );
+  const sourceOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const l of leads) {
+      const src = (l.source || "Geral").trim();
+      if (src) set.add(src);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "pt-BR"));
+  }, [leads]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const qDigits = search.replace(/\D/g, "");
+    return leads.filter((l) => {
+      if (month !== "all" && (l.createdAt ?? "").slice(0, 7) !== month) return false;
+      if (sourceFilter !== "all" && (l.source || "Geral") !== sourceFilter) return false;
+      if (q) {
+        const nameMatch = l.name.toLowerCase().includes(q);
+        const phoneDigits = (l.phone ?? "").replace(/\D/g, "");
+        const phoneMatch = (qDigits.length > 0 && phoneDigits.includes(qDigits)) || (l.phone ?? "").includes(search.trim());
+        if (!nameMatch && !phoneMatch) return false;
+      }
+      return true;
+    });
+  }, [leads, month, sourceFilter, search]);
 
   const byStage = useMemo(() => {
     const map = new Map<string, Lead[]>();
@@ -174,10 +226,52 @@ export function FunilBoard({
     });
     if (result.status === "moved") {
       toast.success(`Movido para: ${targetStage.name}`);
+      if (isLossStageName(targetStage.name)) {
+        setLostReason("");
+        setLostPrompt({
+          leadId: lead.id,
+          leadName: lead.name,
+          dealId: lead.dealId,
+          stageName: targetStage.name,
+        });
+      }
     } else if (result.status === "failed") {
       toast.error("Não foi possível confirmar a mudança de etapa. Confira o funil antes de tentar novamente.");
     } else {
       toast.info("Aguarde a mudança de etapa em andamento.");
+    }
+  }
+
+  async function saveLostReason() {
+    if (!lostPrompt) return;
+    const reason = lostReason.trim();
+    if (!reason) {
+      toast.error("Informe ou selecione o motivo da perda");
+      return;
+    }
+    setSavingLost(true);
+    try {
+      const supabase = createClient();
+      const dealId = leads.find((l) => l.id === lostPrompt.leadId)?.dealId ?? lostPrompt.dealId;
+      const patch = { lost_reason: reason, lost_at: new Date().toISOString() };
+      const query = dealId
+        ? supabase.from("deals").update(patch).eq("id", dealId).eq("org_id", org.id)
+        : supabase.from("deals").update(patch).eq("patient_id", lostPrompt.leadId).eq("org_id", org.id);
+      const { error } = await query;
+      if (error) {
+        if (isMissingDbResourceError(error)) {
+          toast.info("Etapa atualizada (coluna lost_reason pendente de migração no banco)");
+          setLostPrompt(null);
+          return;
+        }
+        throw error;
+      }
+      toast.success("Motivo de perda registrado");
+      setLostPrompt(null);
+    } catch (e) {
+      toast.error("Não foi possível salvar o motivo", { description: String((e as Error).message) });
+    } finally {
+      setSavingLost(false);
     }
   }
 
@@ -186,10 +280,34 @@ export function FunilBoard({
   return (
     <div>
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <span className="text-sm text-muted-foreground">Mês de entrada</span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="relative w-56">
+            <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar nome ou telefone..."
+              aria-label="Buscar lead no funil"
+              className="pl-9"
+            />
+          </div>
+
+          <Select value={sourceFilter} onValueChange={(v) => setSourceFilter(v ?? "all")}>
+            <SelectTrigger className="w-[170px]" aria-label="Filtrar por origem">
+              <SelectValue>
+                {sourceFilter === "all" ? "Todas as origens" : sourceFilter}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">Todas as origens</SelectItem>
+              {sourceOptions.map((s) => (
+                <SelectItem key={s} value={s}>{s}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
           <Select value={month} onValueChange={(v) => setMonth(v ?? "all")}>
-            <SelectTrigger className="w-[170px]">
+            <SelectTrigger className="w-[165px]" aria-label="Mês de entrada">
               <SelectValue>
                 {month === "all"
                   ? "Todos os meses"
@@ -238,6 +356,52 @@ export function FunilBoard({
       </DndContext>
 
       <PatientPanel patientId={panelId} onClose={() => setPanelId(null)} />
+
+      <Dialog open={!!lostPrompt} onOpenChange={(o) => !o && setLostPrompt(null)}>
+        <DialogContent className="gap-0 p-0 sm:max-w-md">
+          <DialogHeader className="border-b border-border px-5 py-4">
+            <DialogTitle className="font-heading">Motivo de Perda / Reprovação</DialogTitle>
+            <DialogDescription>
+              Registre por que {lostPrompt?.leadName} foi movido para <strong>{lostPrompt?.stageName}</strong>.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 px-5 py-4">
+            <div className="flex flex-wrap gap-1.5">
+              {LOSS_REASON_PRESETS.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => setLostReason(preset)}
+                  className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${
+                    lostReason === preset
+                      ? "border-primary bg-primary/15 text-primary"
+                      : "border-white/10 bg-white/[0.03] text-muted-foreground hover:border-white/20 hover:text-foreground"
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="lost-reason-input">Detalhe do motivo</Label>
+              <Input
+                id="lost-reason-input"
+                value={lostReason}
+                onChange={(e) => setLostReason(e.target.value)}
+                placeholder="Ex: Achou o valor alto / Sem retorno"
+              />
+            </div>
+          </div>
+          <DialogFooter className="border-t border-border px-5 py-3.5">
+            <Button type="button" variant="outline" onClick={() => setLostPrompt(null)}>
+              Pular
+            </Button>
+            <Button type="button" onClick={() => void saveLostReason()} disabled={savingLost}>
+              {savingLost ? "Salvando..." : "Salvar motivo"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

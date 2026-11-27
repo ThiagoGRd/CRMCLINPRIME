@@ -459,6 +459,13 @@ export function InboxClient() {
   // Painéis da equipe (um por canal) com a contagem de "aguardando resposta"; a busca só filtra a lista.
   const panels = useMemo(() => buildPanels(activeChannels, convs, lastByChannel), [activeChannels, convs, lastByChannel]);
   const allAwaiting = useMemo(() => countAwaiting(convs, lastBy), [convs, lastBy]);
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    document.title = allAwaiting > 0 ? `(${allAwaiting}) Conversas · ClinPrime` : "ClinPrime CRM";
+    return () => {
+      if (typeof document !== "undefined") document.title = "ClinPrime CRM";
+    };
+  }, [allAwaiting]);
   const filteredConvs = useMemo(() => {
     const base = channelFilter === "all" ? convs : panels.find((p) => p.id === channelFilter)?.convs ?? [];
     const q = search.trim().toLowerCase();
@@ -566,6 +573,7 @@ export function InboxClient() {
               channels={(scopedChannel ? activeChannels.filter((ch) => ch.id === scopedChannel) : connectedChannels)
                 .map((ch) => ({ id: ch.id, label: channelLabel(ch), color: panelOf(ch.id)?.color ?? "#9ca3af" }))}
               channelId={sendChannelId} onChannel={setSendChannelId} channelLocked={Boolean(scopedChannel)}
+              patientId={active?.id} patientName={active?.name}
             />
           </>
         )}

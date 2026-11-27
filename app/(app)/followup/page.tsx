@@ -1,5 +1,5 @@
-import { FollowupClient } from "@/components/followup/followup-client";
+import { redirect } from "next/navigation";
 
 export default function FollowupPage() {
-  return <FollowupClient />;
+  redirect("/automacoes?aba=orcamentos");
 }

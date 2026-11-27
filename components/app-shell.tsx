@@ -9,6 +9,7 @@ import { createClient } from "@/lib/supabase/client";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ShieldCheck, LogOut, Plus, Menu, X } from "lucide-react";
+import { isSafeLogoUrl } from "@/lib/ui-helpers";
 import { OverdueBadge } from "@/components/fila/overdue-badge";
 import { OverdueWatcher } from "@/components/fila/overdue-watcher";
 import { Copilot } from "@/components/copilot/copilot";
@@ -25,6 +26,9 @@ export function AppShell({
   const org = useOrg();
   const active = navByHref(pathname);
   const [openAt, setOpenAt] = useState<string | null>(null);
+  const [failedLogoUrl, setFailedLogoUrl] = useState<string | null>(null);
+  const safeLogoUrl = isSafeLogoUrl(org.logoUrl);
+  const showLogo = Boolean(safeLogoUrl && failedLogoUrl !== safeLogoUrl);
   const open = openAt !== null;
   // navegar zera o estado (setState durante a render), senão voltar à rota original reabriria o menu
   if (nextMenuOpenAt(openAt, pathname) !== openAt) setOpenAt(null);
@@ -73,12 +77,22 @@ export function AppShell({
         )}
       >
         <div className="flex items-center gap-3 border-b border-white/[0.06] px-5 py-4.5">
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-primary via-indigo-500 to-emerald-500 text-white shadow-[0_4px_14px_rgba(99,102,241,0.35)]">
-            <ShieldCheck className="h-5 w-5" />
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-xl bg-gradient-to-br from-primary via-indigo-500 to-emerald-500 text-white shadow-[0_4px_14px_rgba(99,102,241,0.35)]">
+            {showLogo ? (
+              // eslint-disable-next-line @next/next/no-img-element -- URL externa dinâmica validada por isSafeLogoUrl
+              <img
+                src={safeLogoUrl!}
+                alt={org.name || "ClinPrime"}
+                onError={() => setFailedLogoUrl(safeLogoUrl)}
+                className="h-full w-full object-cover"
+              />
+            ) : (
+              <ShieldCheck className="h-5 w-5" />
+            )}
           </div>
-          <div>
-            <span className="font-heading text-lg font-bold tracking-tight text-foreground">
-              ClinPrime
+          <div className="min-w-0">
+            <span className="block truncate font-heading text-lg font-bold tracking-tight text-foreground">
+              {org.name || "ClinPrime"}
             </span>
             <span className="block text-[10px] font-medium tracking-wider text-emerald-400/90 uppercase">
               Odontologia & IA
