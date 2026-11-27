@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { createClient } from "@/lib/supabase/client";
 import { useOrg } from "@/components/org-context";
 import { CC_BADGE } from "@/lib/funil";
@@ -13,18 +14,30 @@ import { FRONTS, urgency } from "@/lib/tasks";
 import { listPatientTasks } from "@/lib/tasks-data";
 import { invalidateTaskCaches } from "@/lib/task-cache";
 import { buildTimeline, matchByPhone } from "@/lib/timeline";
+import { isMissingDbResourceError } from "@/lib/ui-helpers";
 import { NewTaskDialog } from "@/components/fila/new-task-dialog";
 import { PatientTimeline } from "./patient-timeline";
 import { phoneCanon } from "../../supabase/functions/_shared/wa";
-import { MessageSquare, Pencil, Plus } from "lucide-react";
+import { Download, MessageSquare, Pencil, Plus, ShieldAlert, UserX } from "lucide-react";
+import { toast } from "sonner";
 
 const dueFmt = new Intl.DateTimeFormat("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+
+const BASE_PATIENT_COLS = "id,name,phone,source,treatment_interest,channel,notes,tags,created_at,clinicorp_status,clinicorp_amount,front,assigned_to,care_status";
+const EXT_PATIENT_COLS = `${BASE_PATIENT_COLS},email,utm_campaign,consent_status,consent_at,marketing_opt_out,opt_out_at,anonymized_at`;
 
 type PatientRow = {
   id: string; name: string; phone: string | null; source: string | null; treatment_interest: string | null;
   channel: string | null; notes: string | null; tags: string[] | null; created_at: string | null;
   clinicorp_status: string | null; clinicorp_amount: number | string | null;
   front: string | null; assigned_to: string | null; care_status: string | null;
+  email?: string | null;
+  utm_campaign?: string | null;
+  consent_status?: string | null;
+  consent_at?: string | null;
+  marketing_opt_out?: boolean | null;
+  opt_out_at?: string | null;
+  anonymized_at?: string | null;
 };
 
 function Row({ label, value }: { label: string; value: React.ReactNode }) {
@@ -62,15 +75,17 @@ function PanelBody({ patientId, onClose }: { patientId: string; onClose: () => v
   const qc = useQueryClient();
   const supabase = useMemo(() => createClient(), []);
   const [newTask, setNewTask] = useState(false);
+  const [anonymizing, setAnonymizing] = useState(false);
 
   const patient = useQuery({
     queryKey: ["patient-panel", org.id, patientId],
     queryFn: async () => {
-      const { data, error } = await supabase.from("patients")
-        .select("id,name,phone,source,treatment_interest,channel,notes,tags,created_at,clinicorp_status,clinicorp_amount,front,assigned_to,care_status")
-        .eq("id", patientId).maybeSingle();
-      if (error) throw error;
-      return data as PatientRow | null;
+      let res = await supabase.from("patients").select(EXT_PATIENT_COLS).eq("id", patientId).maybeSingle();
+      if (res.error && isMissingDbResourceError(res.error)) {
+        res = await supabase.from("patients").select(BASE_PATIENT_COLS).eq("id", patientId).maybeSingle();
+      }
+      if (res.error) throw res.error;
+      return res.data as unknown as PatientRow | null;
     },
   });
   const p = patient.data;
@@ -136,6 +151,58 @@ function PanelBody({ patientId, onClose }: { patientId: string; onClose: () => v
     invalidateTaskCaches(qc, org.id);
   }
 
+  function exportLgpdJson() {
+    if (!p) return;
+    const payload = {
+      exported_at: new Date().toISOString(),
+      org_id: org.id,
+      patient: p,
+      tasks: tasks.data ?? [],
+      history: history.data ?? null,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `lgpd-paciente-${p.id.slice(0, 8)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    toast.success("Dados do paciente exportados (JSON LGPD)");
+  }
+
+  async function anonymizeLgpd() {
+    if (!p || anonymizing) return;
+    const ok = window.confirm(
+      `Confirmar anonimização LGPD de "${p.name}"? Esta ação remove dados pessoais, mensagens e interrompe cadências.`
+    );
+    if (!ok) return;
+    setAnonymizing(true);
+    try {
+      const { error } = await supabase.rpc("anonymize_patient", {
+        p_org: org.id,
+        p_patient_id: p.id,
+      });
+      if (error) {
+        if (isMissingDbResourceError(error)) {
+          toast.error("Função anonymize_patient ainda não aplicada no banco.");
+          return;
+        }
+        throw error;
+      }
+      toast.success("Paciente anonimizado conforme LGPD");
+      qc.invalidateQueries({ queryKey: ["patient-panel", org.id, patientId] });
+      qc.invalidateQueries({ queryKey: ["patient-history", org.id, patientId] });
+      qc.invalidateQueries({ queryKey: ["patient-tasks", patientId] });
+      qc.invalidateQueries({ queryKey: ["patients"] });
+    } catch (e) {
+      toast.error("Não foi possível anonimizar", { description: String((e as Error).message) });
+    } finally {
+      setAnonymizing(false);
+    }
+  }
+
   if (patient.isError || (patient.isSuccess && !p)) {
     return (
       <div className="p-6">
@@ -157,6 +224,13 @@ function PanelBody({ patientId, onClose }: { patientId: string; onClose: () => v
   const amount = Number(p.clinicorp_amount) || 0;
   const frontLabel = FRONTS.find((f) => f.key === p.front)?.label;
   const overdue = next ? urgency(next.dueAt, new Date()) === "vencida" : false;
+
+  const consentLabel =
+    p.consent_status === "granted"
+      ? "Consentimento concedido"
+      : p.consent_status === "revoked"
+        ? "Consentimento revogado"
+        : "Consentimento pendente";
 
   return (
     <>
@@ -193,7 +267,8 @@ function PanelBody({ patientId, onClose }: { patientId: string; onClose: () => v
         <section aria-label="Dados do paciente">
           <Row label="Etapa no funil" value={stage.isError ? "Indisponível" : stage.data} />
           <Row label="Interesse / Tratamento" value={p.treatment_interest || p.source} />
-          <Row label="Origem" value={p.channel} />
+          <Row label="Origem" value={p.source || p.channel} />
+          <Row label="Campanha" value={p.utm_campaign} />
           <Row label="Etiquetas" value={p.tags?.join(", ")} />
           <Row label="Entrou em" value={formatDateBR(p.created_at)} />
           {p.notes && (
@@ -203,6 +278,42 @@ function PanelBody({ patientId, onClose }: { patientId: string; onClose: () => v
             </div>
           )}
         </section>
+
+        <section aria-label="LGPD e Privacidade" className="rounded-xl border border-white/10 bg-white/[0.02] p-3.5">
+          <div className="mb-2.5 flex items-center justify-between gap-2">
+            <h2 className="flex items-center gap-1.5 text-sm font-semibold">
+              <ShieldAlert className="h-4 w-4 text-primary" />
+              LGPD &amp; Privacidade
+            </h2>
+            {p.anonymized_at && (
+              <Badge variant="destructive">Anonimizado</Badge>
+            )}
+          </div>
+          <div className="mb-3 flex flex-wrap gap-1.5">
+            <Badge variant={p.consent_status === "granted" ? "default" : p.consent_status === "revoked" ? "destructive" : "secondary"}>
+              {consentLabel}
+            </Badge>
+            <Badge variant={p.marketing_opt_out ? "destructive" : "outline"}>
+              {p.marketing_opt_out ? "Opt-out ativo (SAIR)" : "Opt-out não solicitado"}
+            </Badge>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" size="xs" onClick={exportLgpdJson}>
+              <Download className="h-3.5 w-3.5" /> Exportar JSON (LGPD)
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              size="xs"
+              disabled={anonymizing || Boolean(p.anonymized_at)}
+              onClick={() => void anonymizeLgpd()}
+            >
+              <UserX className="h-3.5 w-3.5" />
+              {anonymizing ? "Anonimizando..." : "Anonimizar (LGPD)"}
+            </Button>
+          </div>
+        </section>
+
         <section aria-label="Linha do tempo">
           <h2 className="mb-3 text-sm font-semibold">Linha do tempo</h2>
           {history.isError || tasks.isError ? (

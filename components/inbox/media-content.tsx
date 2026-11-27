@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { createClient } from "@/lib/supabase/client";
 import { hasFetchableMedia, safeMediaType, type InboxMessage, type MediaKind } from "@/lib/inbox";
+import { AUDIO_PLAYBACK_RATES } from "../../lib/ui-helpers";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Camera, Download, FileText, Mic, Pause, Play, Sticker, Video } from "lucide-react";
 
@@ -201,8 +202,6 @@ function fmtTime(s: number): string {
   return `${m}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
 }
 
-const RATES = [1, 1.5, 2];
-
 // forma de onda decorativa, fixa por mensagem (alturas em %)
 function waveform(seed: string): number[] {
   let h = 7;
@@ -220,16 +219,27 @@ function AudioMedia({ url, seed, transcript, outbound }: { url: string | null; s
   const [rate, setRate] = useState(1);
   const bars = useMemo(() => waveform(seed), [seed]);
   const progress = duration > 0 ? Math.min(1, time / duration) : 0;
-  const readDuration = () => { const d = audioRef.current?.duration ?? 0; if (Number.isFinite(d)) setDuration(d); };
+  const syncRate = () => {
+    if (audioRef.current) audioRef.current.playbackRate = rate;
+  };
+  const readDuration = () => {
+    const d = audioRef.current?.duration ?? 0;
+    if (Number.isFinite(d)) setDuration(d);
+    syncRate();
+  };
+
+  useEffect(() => {
+    if (audioRef.current) audioRef.current.playbackRate = rate;
+  }, [rate, url]);
 
   function toggle() {
     const a = audioRef.current;
     if (!a) return;
+    a.playbackRate = rate;
     if (a.paused) void a.play().catch(() => setPlaying(false));
     else a.pause();
   }
-  function cycleRate() {
-    const next = RATES[(RATES.indexOf(rate) + 1) % RATES.length];
+  function applyRate(next: number) {
     setRate(next);
     if (audioRef.current) audioRef.current.playbackRate = next;
   }
@@ -242,7 +252,7 @@ function AudioMedia({ url, seed, transcript, outbound }: { url: string | null; s
             ref={audioRef} src={url} preload="metadata"
             onLoadedMetadata={readDuration} onDurationChange={readDuration}
             onTimeUpdate={(e) => setTime(e.currentTarget.currentTime)}
-            onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
+            onPlay={() => { syncRate(); setPlaying(true); }} onPause={() => setPlaying(false)}
             onEnded={() => { setPlaying(false); setTime(0); }}
           />
         )}
@@ -276,13 +286,27 @@ function AudioMedia({ url, seed, transcript, outbound }: { url: string | null; s
           </div>
           <div className="mt-0.5 flex items-center justify-between text-[10.5px] tabular-nums text-foreground/55">
             <span>{fmtTime(playing || time > 0 ? time : duration)}</span>
-            <button
-              type="button" onClick={cycleRate} disabled={!url}
-              aria-label={`Velocidade ${rate}x`}
-              className="mr-12 rounded-full bg-white/10 px-1.5 py-px text-[10px] font-semibold text-foreground/80 outline-none hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40"
+            <div
+              role="group"
+              aria-label="Velocidade do áudio"
+              className="mr-12 inline-flex items-center gap-0.5 rounded-full bg-white/10 p-0.5"
             >
-              {String(rate).replace(".", ",")}x
-            </button>
+              {AUDIO_PLAYBACK_RATES.map((r) => (
+                <button
+                  key={r}
+                  type="button"
+                  onClick={() => applyRate(r)}
+                  disabled={!url}
+                  aria-label={`Velocidade ${r}x`}
+                  aria-pressed={rate === r}
+                  className={`rounded-full px-1.5 py-px text-[10px] font-semibold outline-none transition-colors focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-40 ${
+                    rate === r ? "bg-primary text-primary-foreground" : "text-foreground/75 hover:bg-white/10"
+                  }`}
+                >
+                  {r}x
+                </button>
+              ))}
+            </div>
           </div>
         </div>
       </div>

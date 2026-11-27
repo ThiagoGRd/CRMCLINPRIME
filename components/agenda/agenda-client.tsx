@@ -5,14 +5,19 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createClient } from "@/lib/supabase/client";
 import { useOrg } from "@/components/org-context";
 import { formatPhoneDisplay, MES_FULL } from "@/lib/format";
+import { isMissingDbResourceError } from "@/lib/ui-helpers";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
+  Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogFooter,
 } from "@/components/ui/dialog";
-import { ChevronLeft, ChevronRight, Check, X, Trash2, Plus } from "lucide-react";
+import {
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+} from "@/components/ui/select";
+import { ChevronLeft, ChevronRight, Check, Clock, X, Trash2, Plus } from "lucide-react";
 import { toast } from "sonner";
 
 type Appt = {
@@ -21,36 +26,61 @@ type Appt = {
   status: string; attendance_id: string | null; confirmed?: boolean;
 };
 
+type StatusFilter = "all" | "agendado" | "compareceu" | "faltou";
+
 const ST: Record<string, { txt: string; color: string }> = {
   compareceu: { txt: "Compareceu", color: "#10b981" },
   faltou: { txt: "Faltou", color: "#ef4444" },
   agendado: { txt: "Agendado", color: "#9ca3af" },
 };
 
+const FILTER_OPTIONS: { key: StatusFilter; label: string }[] = [
+  { key: "all", label: "Todos" },
+  { key: "agendado", label: "Agendados" },
+  { key: "compareceu", label: "Compareceram" },
+  { key: "faltou", label: "Faltaram" },
+];
+
 export function AgendaClient() {
   const org = useOrg();
   const qc = useQueryClient();
   const supabase = useMemo(() => createClient(), []);
   const [ref, setRef] = useState(() => { const d = new Date(); return { y: d.getFullYear(), m: d.getMonth() + 1 }; });
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
+  const [waitlistOpen, setWaitlistOpen] = useState(false);
 
   const from = `${ref.y}-${String(ref.m).padStart(2, "0")}-01`;
   const to = `${ref.y}-${String(ref.m).padStart(2, "0")}-${new Date(ref.y, ref.m, 0).getDate()}`;
 
+  const orgStandalone =
+    org.settings?.standalone_agenda === true || org.settings?.agenda_mode === "standalone";
+
   const { data, isLoading } = useQuery({
-    queryKey: ["agenda", from, to],
+    queryKey: ["agenda", org.id, from, to],
     queryFn: async () => {
       const { data, error } = await supabase.functions.invoke("clinicorp-agenda", { body: { from, to, org_id: org.id } });
-      if (error) throw error;
-      return (data?.appointments ?? []) as Appt[];
+      if (error) {
+        return { appointments: [] as Appt[], standalone: orgStandalone };
+      }
+      return {
+        appointments: (data?.appointments ?? []) as Appt[],
+        standalone: Boolean(data?.standalone) || orgStandalone,
+      };
     },
   });
-  const appts = data ?? [];
+  const appts = useMemo(() => data?.appointments ?? [], [data]);
+  const isStandalone = Boolean(data?.standalone ?? orgStandalone);
+
+  const filteredAppts = useMemo(
+    () => (statusFilter === "all" ? appts : appts.filter((a) => a.status === statusFilter)),
+    [appts, statusFilter],
+  );
 
   const byDate = useMemo(() => {
     const map = new Map<string, Appt[]>();
-    for (const a of appts) { if (!map.has(a.date)) map.set(a.date, []); map.get(a.date)!.push(a); }
+    for (const a of filteredAppts) { if (!map.has(a.date)) map.set(a.date, []); map.get(a.date)!.push(a); }
     return Array.from(map.entries()).sort((x, y) => x[0].localeCompare(y[0]));
-  }, [appts]);
+  }, [filteredAppts]);
 
   async function mark(a: Appt, status: string) {
     if (!a.attendance_id) return;
@@ -66,12 +96,12 @@ export function AgendaClient() {
   }
 
   async function cancelAppt(a: Appt) {
-    if (!confirm(`Cancelar a consulta de ${a.patient} (${a.date.split("-").reverse().join("/")} ${a.from}) no Clinicorp?`)) return;
+    if (!confirm(`Cancelar a consulta de ${a.patient} (${a.date.split("-").reverse().join("/")} ${a.from})?`)) return;
     const { data, error } = await supabase.functions.invoke("clinicorp-agenda", {
       body: { action: "cancel", appointment_id: a.clinicorp_id, org_id: org.id },
     });
     if (error || data?.error) toast.error("Erro ao cancelar", { description: data?.error ?? error?.message });
-    else { toast.success("Consulta cancelada no Clinicorp"); qc.invalidateQueries({ queryKey: ["agenda"] }); }
+    else { toast.success("Consulta cancelada"); qc.invalidateQueries({ queryKey: ["agenda"] }); }
   }
 
   return (
@@ -88,17 +118,52 @@ export function AgendaClient() {
             <ChevronRight className="h-4 w-4" />
           </Button>
         </div>
+
+        <div role="group" aria-label="Filtrar por status" className="flex flex-wrap items-center gap-1.5">
+          {FILTER_OPTIONS.map((opt) => {
+            const count = opt.key === "all" ? appts.length : appts.filter((a) => a.status === opt.key).length;
+            const active = statusFilter === opt.key;
+            return (
+              <button
+                key={opt.key}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setStatusFilter(opt.key)}
+                className={`rounded-full border px-3 py-1 text-xs font-medium transition-colors ${
+                  active
+                    ? "border-primary/50 bg-primary/15 text-foreground"
+                    : "border-white/10 bg-white/[0.03] text-muted-foreground hover:bg-white/[0.07] hover:text-foreground"
+                }`}
+              >
+                {opt.label} ({count})
+              </button>
+            );
+          })}
+        </div>
+
         <div className="flex-1" />
-        <span className="rounded-full border border-white/10 bg-white/[0.04] px-3 py-1 text-xs font-semibold tabular-nums text-muted-foreground">
-          {appts.length} consultas no mês
-        </span>
-        <NewAppointmentDialog orgId={org.id} onCreated={() => qc.invalidateQueries({ queryKey: ["agenda"] })} />
+
+        {isStandalone && (
+          <Badge variant="secondary" className="border-amber-400/30 bg-amber-400/10 text-amber-300">
+            Modo Standalone (Agenda própria)
+          </Badge>
+        )}
+
+        <Button variant="outline" onClick={() => setWaitlistOpen(true)}>
+          <Clock className="h-4 w-4 text-amber-400" /> + Lista de Espera (ASAP)
+        </Button>
+
+        <NewAppointmentDialog orgId={org.id} standalone={isStandalone} onCreated={() => qc.invalidateQueries({ queryKey: ["agenda"] })} />
       </div>
 
       {isLoading ? (
-        <div className="py-10 text-center text-muted-foreground">Carregando agenda do Clinicorp...</div>
+        <div className="py-10 text-center text-muted-foreground">
+          {isStandalone ? "Carregando agenda..." : "Carregando agenda do Clinicorp..."}
+        </div>
       ) : byDate.length === 0 ? (
-        <div className="py-10 text-center text-muted-foreground">Nenhuma consulta nesse mês.</div>
+        <div className="py-10 text-center text-muted-foreground">
+          {appts.length === 0 ? "Nenhuma consulta nesse mês." : "Nenhuma consulta com o status selecionado."}
+        </div>
       ) : (
         <div className="space-y-6">
           {byDate.map(([date, list]) => (
@@ -163,7 +228,7 @@ export function AgendaClient() {
                         <Button
                           variant="ghost"
                           size="icon-xs"
-                          title="Cancelar consulta no Clinicorp"
+                          title="Cancelar consulta"
                           className="hover:border-red-500/30 hover:bg-red-500/15 hover:text-red-400"
                           onClick={() => cancelAppt(a)}
                         >
@@ -178,11 +243,152 @@ export function AgendaClient() {
           ))}
         </div>
       )}
+
+      <WaitlistQuickDialog orgId={org.id} open={waitlistOpen} onOpenChange={setWaitlistOpen} />
     </div>
   );
 }
 
-function NewAppointmentDialog({ orgId, onCreated }: { orgId: string; onCreated: () => void }) {
+function WaitlistQuickDialog({
+  orgId,
+  open,
+  onOpenChange,
+}: {
+  orgId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const supabase = useMemo(() => createClient(), []);
+  const qc = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [form, setForm] = useState({
+    patient_name: "",
+    phone: "",
+    procedure_interest: "",
+    preferred_shift: "any",
+    priority: "2",
+  });
+
+  async function submit() {
+    const cleanPhone = form.phone.replace(/\D/g, "");
+    if (!form.patient_name.trim() || !cleanPhone) {
+      toast.error("Informe nome e WhatsApp do paciente");
+      return;
+    }
+    setBusy(true);
+    try {
+      const { error } = await supabase.from("crm_waitlist").insert({
+        org_id: orgId,
+        patient_name: form.patient_name.trim(),
+        phone: cleanPhone,
+        procedure_interest: form.procedure_interest.trim() || null,
+        preferred_shift: form.preferred_shift,
+        priority: Number(form.priority) || 1,
+        status: "waiting",
+      });
+      if (error) {
+        if (isMissingDbResourceError(error)) {
+          toast.error("Tabela crm_waitlist ainda não aplicada no banco.");
+          return;
+        }
+        throw error;
+      }
+      toast.success("Paciente adicionado à Lista de Espera (ASAP)!");
+      qc.invalidateQueries({ queryKey: ["waitlist"] });
+      setForm({ patient_name: "", phone: "", procedure_interest: "", preferred_shift: "any", priority: "2" });
+      onOpenChange(false);
+    } catch (e) {
+      toast.error("Erro ao inscrever na lista de espera", { description: String((e as Error).message) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="gap-0 p-0">
+        <DialogHeader className="border-b border-border px-6 py-4">
+          <DialogTitle className="font-heading">Lista de Espera (ASAP)</DialogTitle>
+          <DialogDescription>
+            Inscreva o paciente para ser acionado em 1 toque quando abrir uma vaga.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="space-y-4 px-6 py-5">
+          <div className="space-y-1.5">
+            <Label>Nome do paciente</Label>
+            <Input
+              value={form.patient_name}
+              onChange={(e) => setForm((f) => ({ ...f, patient_name: e.target.value }))}
+              placeholder="Ex: Ana Paula"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <Label>WhatsApp</Label>
+              <Input
+                value={form.phone}
+                onChange={(e) => setForm((f) => ({ ...f, phone: e.target.value }))}
+                placeholder="82999999999"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label>Procedimento</Label>
+              <Input
+                value={form.procedure_interest}
+                onChange={(e) => setForm((f) => ({ ...f, procedure_interest: e.target.value }))}
+                placeholder="Ex: Avaliação / Limpeza"
+              />
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-4">
+            <div className="space-y-1.5">
+              <Label>Turno preferido</Label>
+              <Select value={form.preferred_shift} onValueChange={(v) => setForm((f) => ({ ...f, preferred_shift: v ?? "any" }))}>
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="any">Qualquer turno</SelectItem>
+                  <SelectItem value="morning">Manhã</SelectItem>
+                  <SelectItem value="afternoon">Tarde</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5">
+              <Label>Prioridade</Label>
+              <Select value={form.priority} onValueChange={(v) => setForm((f) => ({ ...f, priority: v ?? "1" }))}>
+                <SelectTrigger className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="1">Normal</SelectItem>
+                  <SelectItem value="2">Alta</SelectItem>
+                  <SelectItem value="3">Urgente (ASAP)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+        </div>
+        <DialogFooter className="border-t border-border px-6 py-4">
+          <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancelar</Button>
+          <Button type="button" onClick={() => void submit()} disabled={busy}>
+            {busy ? "Salvando..." : "Adicionar à fila"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function NewAppointmentDialog({
+  orgId,
+  standalone,
+  onCreated,
+}: {
+  orgId: string;
+  standalone: boolean;
+  onCreated: () => void;
+}) {
   const supabase = useMemo(() => createClient(), []);
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -221,7 +427,7 @@ function NewAppointmentDialog({ orgId, onCreated }: { orgId: string; onCreated: 
       toast.error("Não foi possível agendar", { description: data?.detail ?? data?.error ?? error?.message });
       return;
     }
-    toast.success("Consulta criada no Clinicorp 🎉");
+    toast.success(standalone ? "Consulta criada na agenda!" : "Consulta criada no Clinicorp 🎉");
     setOpen(false);
     setForm({ name: "", phone: "", date: "", time: "", duration: "30" });
     setTimes(null);
@@ -234,7 +440,9 @@ function NewAppointmentDialog({ orgId, onCreated }: { orgId: string; onCreated: 
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="gap-0 p-0">
           <DialogHeader className="border-b border-border px-6 py-4">
-            <DialogTitle className="font-heading">Agendar consulta (Clinicorp)</DialogTitle>
+            <DialogTitle className="font-heading">
+              {standalone ? "Agendar consulta (Modo Standalone)" : "Agendar consulta (Clinicorp)"}
+            </DialogTitle>
           </DialogHeader>
           <div className="space-y-4 px-6 py-5">
             <div className="space-y-1.5">
@@ -264,7 +472,7 @@ function NewAppointmentDialog({ orgId, onCreated }: { orgId: string; onCreated: 
             {times !== null && (
               <div>
                 <div className="mb-1.5 text-xs text-muted-foreground">
-                  {times.length > 0 ? "Horários livres no Clinicorp:" : "Clinicorp não retornou horários configurados pra essa data — informe o horário manualmente."}
+                  {times.length > 0 ? "Horários livres:" : "Nenhum horário configurado pra essa data — informe o horário manualmente."}
                 </div>
                 <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto">
                   {times.map((t) => (
