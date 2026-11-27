@@ -53,7 +53,7 @@ export function extractAttribution(input: { referral?: ReferralInput; text?: str
 
   let ctwa_clid = nonEmptyStr(ref?.ctwa_clid) ?? nonEmptyStr(ref?.ctwaClid);
   let ad_id = nonEmptyStr(ref?.source_id) ?? nonEmptyStr(ref?.ad_id);
-  let ad_headline = nonEmptyStr(ref?.headline) ?? nonEmptyStr(ref?.ad_headline) ?? nonEmptyStr(ref?.body);
+  const ad_headline = nonEmptyStr(ref?.headline) ?? nonEmptyStr(ref?.ad_headline) ?? nonEmptyStr(ref?.body);
   let utm_source = nonEmptyStr(ref?.utm_source);
   let utm_medium = nonEmptyStr(ref?.utm_medium);
   let utm_campaign = nonEmptyStr(ref?.utm_campaign) ?? nonEmptyStr(ref?.campaign);

@@ -96,14 +96,28 @@ describe("ondas.ts — buildMetaCapiPayload", () => {
       },
     });
 
-    const events = payload.data as Record<string, any>[];
+    type CapiEvent = {
+      action_source?: string;
+      messaging_channel?: string;
+      event_source_url?: string;
+      user_data: {
+        ctwa_clid?: string;
+        ph?: string[];
+        em?: string[];
+        fbc?: string;
+        fbp?: string;
+      };
+      custom_data: Record<string, unknown>;
+    };
+
+    const events = payload.data as CapiEvent[];
     assert.equal(events.length, 1);
     const ev = events[0];
     assert.equal(ev.action_source, "business_messaging");
     assert.equal(ev.messaging_channel, "whatsapp");
     assert.equal(ev.user_data.ctwa_clid, "CTWA_RAW_TOKEN_123");
-    assert.match(ev.user_data.ph[0], /^[a-f0-9]{64}$/);
-    assert.match(ev.user_data.em[0], /^[a-f0-9]{64}$/);
+    assert.match(ev.user_data.ph?.[0] ?? "", /^[a-f0-9]{64}$/);
+    assert.match(ev.user_data.em?.[0] ?? "", /^[a-f0-9]{64}$/);
     assert.equal(ev.custom_data.value, 2500);
     assert.equal(ev.custom_data.currency, "BRL");
     assert.equal(ev.custom_data.order_id, "ord-42");
@@ -126,7 +140,18 @@ describe("ondas.ts — buildMetaCapiPayload", () => {
       eventSourceUrl: "https://clinprime.shop/agendamento",
     });
 
-    const ev = (payload.data as Record<string, any>[])[0];
+    type CapiEventWebsite = {
+      action_source?: string;
+      messaging_channel?: string;
+      event_source_url?: string;
+      user_data: {
+        ctwa_clid?: string;
+        fbc?: string;
+        fbp?: string;
+      };
+    };
+
+    const ev = (payload.data as CapiEventWebsite[])[0];
     assert.equal(ev.action_source, "website");
     assert.equal(ev.messaging_channel, undefined);
     assert.equal(ev.user_data.ctwa_clid, undefined);

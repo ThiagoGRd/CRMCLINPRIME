@@ -250,7 +250,7 @@ Deno.serve(async (req: Request) => {
       if (!primaryChannelName && channel) primaryChannelName = channel.instance_name || channel.display_name || 'whatsapp_cloud';
 
       // --- 1. Inscrição de novos elegíveis por tipo de cadência ---
-      let newEnrollments: any[] = [];
+      const newEnrollments: any[] = [];
 
       if (cad.key === 'resgate_falta') {
         const since = new Date(now.getTime() - 7 * 24 * 3600 * 1000).toISOString().slice(0, 10);
