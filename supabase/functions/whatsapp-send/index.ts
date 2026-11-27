@@ -1,5 +1,5 @@
-// Envio de texto pelo WhatsApp (suporta as pontes Baileys conectadas na VPS + WhatsApp Cloud API da Meta).
-// Responde pelo canal selecionado no Inbox ou pelo último canal usado na conversa com o paciente.
+// Envio pelo WhatsApp (pontes Baileys conectadas na VPS + WhatsApp Cloud API da Meta).
+// Suporta texto, templates aprovados da Meta, mídia (imagem/áudio/vídeo/documento) e botões interativos.
 import { createClient } from 'jsr:@supabase/supabase-js@2';
 import { localToWa } from '../_shared/wa.ts';
 
@@ -13,6 +13,9 @@ function json(b: unknown, s = 200) {
 }
 const GRAPH = 'https://graph.facebook.com/v25.0';
 const TOKEN = Deno.env.get('WA_ACCESS_TOKEN') ?? '';
+const ALLOWED_MEDIA_TYPES = new Set(['image', 'audio', 'video', 'document']);
+
+type InteractiveButton = { id?: string; title: string };
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors });
@@ -21,7 +24,9 @@ Deno.serve(async (req) => {
     const { data: settingsRows } = await admin.from('platform_settings').select('key, value');
     const settings = Object.fromEntries((settingsRows ?? []).map((r: any) => [r.key, r.value]));
     const sysKey = req.headers.get('x-system-key') ?? '';
-    const isSystem = Boolean(sysKey && settings.cadence_secret && sysKey === settings.cadence_secret);
+    const isSystem = Boolean(
+      sysKey && ((settings.cadence_secret && sysKey === settings.cadence_secret) || sysKey === Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')),
+    );
 
     let userId: string | null = null;
     if (!isSystem) {
@@ -31,16 +36,56 @@ Deno.serve(async (req) => {
       userId = user.id;
     }
 
-    const { patient_id, text, channel_id, dry_run } = await req.json();
-    const body = String(text ?? '').trim();
-    if (!patient_id || !body) return json({ error: 'parametros invalidos' }, 400);
-    if (body.length > 4096) return json({ error: 'mensagem acima de 4096 caracteres' }, 400);
+    const reqBody = await req.json().catch(() => ({}));
+    const {
+      patient_id,
+      text,
+      channel_id,
+      dry_run,
+      template_name,
+      template_language,
+      template_components,
+      media_url,
+      media_type,
+      media_filename,
+      buttons,
+    } = reqBody;
 
-    const { data: patient } = await admin
+    const body = String(text ?? '').trim();
+    const tplName = typeof template_name === 'string' ? template_name.trim() : '';
+    const tplLang = typeof template_language === 'string' && template_language.trim() ? template_language.trim() : 'pt_BR';
+    const mediaUrl = typeof media_url === 'string' ? media_url.trim() : '';
+    const mediaType = typeof media_type === 'string' ? media_type.trim().toLowerCase() : '';
+    const btnList: InteractiveButton[] = Array.isArray(buttons)
+      ? buttons.filter((b: any) => b && String(b.title ?? '').trim()).slice(0, 3)
+      : [];
+
+    if (!patient_id || (!body && !tplName && !mediaUrl)) {
+      return json({ error: 'parametros invalidos' }, 400);
+    }
+    if (body.length > 4096) return json({ error: 'mensagem acima de 4096 caracteres' }, 400);
+    if (mediaUrl && !ALLOWED_MEDIA_TYPES.has(mediaType)) {
+      return json({ error: 'media_type deve ser image, audio, video ou document' }, 400);
+    }
+
+    // Busca paciente (com fallback seguro caso first_response_at ainda não exista no banco)
+    let patient: { id: string; org_id: string; phone: string | null; chat_session_id: string | null; first_response_at?: string | null } | null = null;
+    const { data: pFull, error: pErr } = await admin
       .from('crm_patients')
-      .select('id, org_id, phone, chat_session_id')
+      .select('id, org_id, phone, chat_session_id, first_response_at')
       .eq('id', patient_id)
       .maybeSingle();
+    if (!pErr) {
+      patient = pFull;
+    } else {
+      const { data: pBase } = await admin
+        .from('crm_patients')
+        .select('id, org_id, phone, chat_session_id')
+        .eq('id', patient_id)
+        .maybeSingle();
+      patient = pBase;
+    }
+
     if (!patient?.phone) return json({ error: 'paciente sem telefone' }, 404);
 
     if (!isSystem) {
@@ -81,9 +126,36 @@ Deno.serve(async (req) => {
       }
     }
 
-    // 3. Fallback: primeiro canal conectado (priorizando recepcao -> layla -> diana)
+    // 3. Fallback: primeiro canal conectado
     if (!channel) {
       channel = channels.find((c: any) => c.status === 'connected') ?? channels[0];
+    }
+
+    async function finalizePatientAndAudit(nowIso: string, msgType: string, msgStatus: string) {
+      const upd: Record<string, unknown> = { last_message_at: nowIso };
+      if (!patient!.first_response_at) upd.first_response_at = nowIso;
+      const { error: updErr } = await admin.from('crm_patients').update(upd).eq('id', patient!.id);
+      if (updErr && upd.first_response_at) {
+        await admin.from('crm_patients').update({ last_message_at: nowIso }).eq('id', patient!.id);
+      }
+
+      try {
+        await admin.from('crm_activity_logs').insert({
+          org_id: patient!.org_id,
+          patient_id: patient!.id,
+          user_id: userId,
+          action: 'message_sent',
+          details: {
+            channel_id: channel.id,
+            channel_type: channel.type,
+            message_type: msgType,
+            status: msgStatus,
+            template_name: tplName || null,
+          },
+        });
+      } catch {
+        // log não pode impedir retorno de mensagem enviada
+      }
     }
 
     // --- Caso A: Canal conectado na VPS (Esquadrão Baileys: recepcao, layla, diana) ---
@@ -91,12 +163,22 @@ Deno.serve(async (req) => {
       const vpsBridgeUrl = settings.vps_bridge_url || 'https://evolution.clinprime.shop/crm-bridge';
       const systemKey = settings.cadence_secret;
 
+      let vpsText = body;
+      if (!vpsText && tplName) vpsText = `[Template: ${tplName}]`;
+      if (mediaUrl && !vpsText) vpsText = mediaUrl;
+      else if (mediaUrl && vpsText) vpsText = `${vpsText}\n${mediaUrl}`;
+      if (btnList.length > 0 && vpsText) {
+        const opts = btnList.map((b, i) => `${i + 1}. ${b.title}`).join(' | ');
+        vpsText = `${vpsText}\n\nOpções: ${opts}`;
+      }
+
       if (dry_run) {
         return json({
           ok: true,
           dry_run: true,
           channel: { id: channel.id, instance_name: channel.instance_name, display_name: channel.display_name, status: channel.status },
           destination: { phone: localToWa(patient.phone), chat_id: patient.chat_session_id },
+          preview: vpsText,
         });
       }
 
@@ -114,7 +196,7 @@ Deno.serve(async (req) => {
             instance: channel.instance_name,
             phone: localToWa(patient.phone),
             chat_id: patient.chat_session_id,
-            text: body,
+            text: vpsText,
           }),
           signal: AbortSignal.timeout(7000),
         });
@@ -130,6 +212,7 @@ Deno.serve(async (req) => {
       }
 
       const now = new Date().toISOString();
+      const msgType = mediaUrl ? mediaType : (tplName ? 'template' : 'text');
       const { data: inserted, error } = await admin
         .from('crm_messages')
         .insert({
@@ -137,10 +220,11 @@ Deno.serve(async (req) => {
           patient_id: patient.id,
           channel_id: channel.id,
           direction: 'outbound',
-          content: body,
-          message_type: 'text',
+          content: vpsText,
+          message_type: msgType,
           status,
           whatsapp_message_id: sentWamid,
+          media_url: mediaUrl || null,
           sent_by: userId,
           created_at: now,
         })
@@ -148,7 +232,7 @@ Deno.serve(async (req) => {
         .single();
 
       if (error) return json({ error: error.message }, 500);
-      await admin.from('crm_patients').update({ last_message_at: now }).eq('id', patient.id);
+      await finalizePatientAndAudit(now, msgType, status);
       return json({ message: inserted, channel: { id: channel.id, name: channel.display_name } });
     }
 
@@ -158,10 +242,83 @@ Deno.serve(async (req) => {
     const token = secret?.access_token ?? TOKEN;
     if (!token) return json({ error: 'numero sem token de acesso' }, 500);
 
+    const to = localToWa(patient.phone);
+    let metaPayload: Record<string, unknown>;
+    let storedContent = body;
+    let storedType = 'text';
+
+    if (tplName) {
+      const tplObj: Record<string, unknown> = {
+        name: tplName,
+        language: { code: tplLang },
+      };
+      if (Array.isArray(template_components) && template_components.length > 0) {
+        tplObj.components = template_components;
+      }
+      metaPayload = {
+        messaging_product: 'whatsapp',
+        to,
+        type: 'template',
+        template: tplObj,
+      };
+      storedContent = body || `[Template: ${tplName}]`;
+      storedType = 'template';
+    } else if (mediaUrl) {
+      const mediaObj: Record<string, unknown> = { link: mediaUrl };
+      if (body && mediaType !== 'audio') mediaObj.caption = body;
+      if (media_filename && mediaType === 'document') mediaObj.filename = String(media_filename);
+      metaPayload = {
+        messaging_product: 'whatsapp',
+        to,
+        type: mediaType,
+        [mediaType]: mediaObj,
+      };
+      storedContent = body || `[${mediaType}]`;
+      storedType = mediaType;
+    } else if (btnList.length > 0) {
+      metaPayload = {
+        messaging_product: 'whatsapp',
+        to,
+        type: 'interactive',
+        interactive: {
+          type: 'button',
+          body: { text: body },
+          action: {
+            buttons: btnList.map((b, idx) => ({
+              type: 'reply',
+              reply: {
+                id: String(b.id || `btn_${idx + 1}`).slice(0, 256),
+                title: String(b.title).trim().slice(0, 20),
+              },
+            })),
+          },
+        },
+      };
+      storedContent = body;
+      storedType = 'text';
+    } else {
+      metaPayload = {
+        messaging_product: 'whatsapp',
+        to,
+        type: 'text',
+        text: { body },
+      };
+    }
+
+    if (dry_run) {
+      return json({
+        ok: true,
+        dry_run: true,
+        channel: { id: channel.id, phone_number_id: channel.phone_number_id, display_name: channel.display_name, status: channel.status },
+        destination: { phone: to },
+        meta_payload: metaPayload,
+      });
+    }
+
     const r = await fetch(`${GRAPH}/${channel.phone_number_id}/messages`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ messaging_product: 'whatsapp', to: localToWa(patient.phone), type: 'text', text: { body } }),
+      body: JSON.stringify(metaPayload),
     });
     const res = await r.json();
     if (!r.ok) {
@@ -176,16 +333,18 @@ Deno.serve(async (req) => {
       patient_id: patient.id,
       channel_id: channel.id,
       direction: 'outbound',
-      content: body,
-      message_type: 'text',
+      content: storedContent,
+      message_type: storedType,
       status: 'sent',
       whatsapp_message_id: res.messages?.[0]?.id,
+      media_url: mediaUrl || null,
       sent_by: userId,
       created_at: now,
     }).select('id,patient_id,channel_id,direction,content,status,created_at').single();
     if (error) return json({ error: error.message }, 500);
-    await admin.from('crm_patients').update({ last_message_at: now }).eq('id', patient.id);
-    return json({ message: inserted });
+
+    await finalizePatientAndAudit(now, storedType, 'sent');
+    return json({ message: inserted, channel: { id: channel.id, name: channel.display_name } });
   } catch (e) {
     return json({ error: String((e as Error).message ?? e) }, 500);
   }

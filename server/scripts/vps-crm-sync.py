@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import urllib.error
@@ -19,6 +20,10 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+SYSTEM_KEY = os.environ.get("CRM_SYSTEM_KEY", "").strip()
+if not SYSTEM_KEY:
+    raise SystemExit("ERRO: variável de ambiente CRM_SYSTEM_KEY é obrigatória.")
 
 from db import DADOS, connect
 
@@ -29,10 +34,6 @@ LOG = DADOS / "logs" / "crm_sync.log"
 SUPABASE_SYNC_URL = os.environ.get(
     "CRM_SUPABASE_SYNC_URL",
     "https://sterdootrqzlnbbidkcj.supabase.co/functions/v1/evolution-proxy",
-)
-SYSTEM_KEY = os.environ.get(
-    "CRM_SYSTEM_KEY",
-    "9464b805-4fa0-465e-96fb-0b8cbcfac6a2",
 )
 ORG_ID = os.environ.get(
     "CRM_ORG_ID",
@@ -267,6 +268,57 @@ def call_supabase_edge(action: str, payload: dict) -> dict | None:
         return None
 
 
+BASE_MESSAGE_COLS = [
+    "id",
+    "numero",
+    "received_at",
+    "msg_ts",
+    "chat_id",
+    "is_group",
+    "sender_id",
+    "sender_name",
+    "from_owner",
+    "message_id",
+    "kind",
+    "text",
+    "transcript",
+    "chat_label",
+]
+OPTIONAL_AD_COLS = ("ctwa_clid", "ad_id", "ad_title", "referral")
+
+
+def get_message_select_cols(conn: sqlite3.Connection) -> str:
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+    cols = list(BASE_MESSAGE_COLS)
+    for col in OPTIONAL_AD_COLS:
+        if col in existing:
+            cols.append(col)
+    return ", ".join(cols)
+
+
+def extract_ad_metadata(row: sqlite3.Row) -> dict:
+    keys = set(row.keys())
+    meta: dict[str, str] = {}
+    for col in ("ctwa_clid", "ad_id", "ad_title"):
+        if col in keys and row[col]:
+            val = str(row[col]).strip()
+            if val:
+                meta[col] = val
+    if "referral" in keys and row["referral"]:
+        try:
+            ref = json.loads(row["referral"]) if isinstance(row["referral"], str) else row["referral"]
+            if isinstance(ref, dict):
+                if not meta.get("ctwa_clid") and ref.get("ctwa_clid"):
+                    meta["ctwa_clid"] = str(ref["ctwa_clid"]).strip()
+                if not meta.get("ad_id") and (ref.get("ad_id") or ref.get("source_id")):
+                    meta["ad_id"] = str(ref.get("ad_id") or ref.get("source_id")).strip()
+                if not meta.get("ad_title") and (ref.get("ad_title") or ref.get("headline")):
+                    meta["ad_title"] = str(ref.get("ad_title") or ref.get("headline")).strip()
+        except Exception:
+            pass
+    return meta
+
+
 def sync_history_for_phone(target_phone: str) -> dict:
     """Busca todo o histórico de um telefone em mensagens.db e sincroniza com o Supabase."""
     target_canon = phone_canon(target_phone)
@@ -276,9 +328,9 @@ def sync_history_for_phone(target_phone: str) -> dict:
     numeros_cfg = load_numeros()
     matched_items = []
     with connect(readonly=True) as conn:
+        select_cols = get_message_select_cols(conn)
         rows = conn.execute(
-            "SELECT id, numero, received_at, msg_ts, chat_id, is_group, sender_id, sender_name, "
-            "from_owner, message_id, kind, text, transcript, chat_label "
+            f"SELECT {select_cols} "
             "FROM messages "
             "WHERE is_group = 0 AND numero IN ('recepcao', 'layla', 'diana', 'thiago') "
             "ORDER BY id ASC"
@@ -293,20 +345,20 @@ def sync_history_for_phone(target_phone: str) -> dict:
             msg_id = r["message_id"] or f"local-{r['id']}"
             ts = r["msg_ts"] or r["received_at"]
             contact_name = r["chat_label"] if r["from_owner"] else (r["sender_name"] or r["chat_label"])
-            matched_items.append(
-                {
-                    "instance": numero,
-                    "phone": ph,
-                    "chat_id": r["chat_id"],
-                    "sender_name": contact_name,
-                    "chat_label": r["chat_label"],
-                    "from_owner": bool(r["from_owner"]),
-                    "wamid": f"{numero}:{msg_id}",
-                    "content": content,
-                    "message_type": msg_type,
-                    "timestamp": ts,
-                }
-            )
+            item = {
+                "instance": numero,
+                "phone": ph,
+                "chat_id": r["chat_id"],
+                "sender_name": contact_name,
+                "chat_label": r["chat_label"],
+                "from_owner": bool(r["from_owner"]),
+                "wamid": f"{numero}:{msg_id}",
+                "content": content,
+                "message_type": msg_type,
+                "timestamp": ts,
+            }
+            item.update(extract_ad_metadata(r))
+            matched_items.append(item)
 
     total_synced = 0
     for i in range(0, len(matched_items), 200):
@@ -420,9 +472,9 @@ def sync_loop() -> None:
             max_row_id = last_id
 
             with connect(readonly=True) as conn:
+                select_cols = get_message_select_cols(conn)
                 rows = conn.execute(
-                    "SELECT id, numero, received_at, msg_ts, chat_id, is_group, sender_id, sender_name, "
-                    "from_owner, message_id, kind, text, transcript, chat_label "
+                    f"SELECT {select_cols} "
                     "FROM messages "
                     "WHERE id > ? AND is_group = 0 AND numero IN ('recepcao', 'layla', 'diana', 'thiago') "
                     "ORDER BY id ASC LIMIT ?",
@@ -434,8 +486,7 @@ def sync_loop() -> None:
                 if pending_audio_ids:
                     placeholders = ",".join("?" for _ in pending_audio_ids)
                     audio_rows = conn.execute(
-                        f"SELECT id, numero, received_at, msg_ts, chat_id, is_group, sender_id, sender_name, "
-                        f"from_owner, message_id, kind, text, transcript, chat_label "
+                        f"SELECT {select_cols} "
                         f"FROM messages WHERE id IN ({placeholders}) AND transcript IS NOT NULL",
                         tuple(pending_audio_ids),
                     ).fetchall()
@@ -464,20 +515,20 @@ def sync_loop() -> None:
                     msg_id = r["message_id"] or f"local-{r['id']}"
                     ts = r["msg_ts"] or r["received_at"]
                     contact_name = r["chat_label"] if r["from_owner"] else (r["sender_name"] or r["chat_label"])
-                    batch_items.append(
-                        {
-                            "instance": numero,
-                            "phone": phone,
-                            "chat_id": r["chat_id"],
-                            "sender_name": contact_name,
-                            "chat_label": r["chat_label"],
-                            "from_owner": bool(r["from_owner"]),
-                            "wamid": f"{numero}:{msg_id}",
-                            "content": content,
-                            "message_type": msg_type,
-                            "timestamp": ts,
-                        }
-                    )
+                    item = {
+                        "instance": numero,
+                        "phone": phone,
+                        "chat_id": r["chat_id"],
+                        "sender_name": contact_name,
+                        "chat_label": r["chat_label"],
+                        "from_owner": bool(r["from_owner"]),
+                        "wamid": f"{numero}:{msg_id}",
+                        "content": content,
+                        "message_type": msg_type,
+                        "timestamp": ts,
+                    }
+                    item.update(extract_ad_metadata(r))
+                    batch_items.append(item)
 
             res = call_supabase_edge(
                 "vps_sync",
